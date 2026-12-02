@@ -318,14 +318,18 @@ def unreadable(f, t, of="original"):
     num = lambda p: f"{places[p][1:]} of the original file" if p in places else f"{p[1:]} of the {of} file"
     told = [f'{cap(track_name(p, f["tracks"][p]["lang"], num(p), f["tracks"][p]))} can\'t be read as text, so they were '
             f'removed and saved beside the file as {bold(os.path.basename(f["tracks"][p]["sidecar"]))}.' for p in tracks]
-    left = lambda why: decide.KEPT_OUT[decide.kept_out(why)][1] + " The conversion to MKV left them out, and the file was left beside the video as it is."
+    line = decide.stop_line   # where mkvmerge stops reading the file, see decide.srt_read()
+    stop = lambda why: f"mkvmerge stops reading the file at line {line(why)}, so the MKV would lose every line after it"
+    left = lambda why: ((f"can't go into the MKV as they are, because {stop(why)}." if line(why) else decide.KEPT_OUT[decide.kept_out(why)][1])
+                        + " The conversion to MKV left them out, and the file was left beside the video as it is.")
     rest = [(n, x) for n, x in sorted(f["tracks"].items()) if n not in tracks]
     unread = [(n, x["unread"]) for n, x in rest if x.get("unread")]
     if len(unread) > 1:
         told += [f"The subtitles in {len(unread)} files can't go into the MKV as they are. The conversion to MKV left them out, and the files were "
                  "left beside the video as they are."]
+        told += [f"For {bold(n)}, {stop(why)}." for n, why in unread if line(why)]
         for key, (_, _, many) in decide.KEPT_OUT.items():
-            names = [bold(n) for n, why in unread if decide.kept_out(why) == key]
+            names = [bold(n) for n, why in unread if decide.kept_out(why) == key and not line(why)]
             told += [many(and_list(names), len(names))] if names else []
     else:
         told += [f'{cap(sub_name(n, {}))} {left(why)}' for n, why in unread]

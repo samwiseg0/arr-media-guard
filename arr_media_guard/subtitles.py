@@ -285,8 +285,8 @@ def subtitle_blocks(path, j, want, codecs, cap, use, failed, capped=None, bad=No
     """{track position: use(its blocks)} for the tracks of codecs at the positions in want. mkvmerge and ffmpeg index
     every subtitle block in the Cues, so the read takes the Cues and then each block by its index entry, one small read
     each. It never reads a Cluster in full, so the cost does not grow with the file size. use gets an iterator of
-    (start seconds, duration seconds or None, text) over at most cap blocks, read one at a time while use asks. A
-    picture track gives the frame's bytes for its text, and a PGS block only its first bytes, see picture_cues(). A
+    (start seconds, duration seconds or None, text) over at most cap blocks in file order, read one at a time while use
+    asks, see decide.cue_blocks(). A picture track gives the frame's bytes for its text, and a PGS block only its first bytes, see picture_cues(). A
     track with a content encoding other than zlib, and a track the Cues do not index get no entry, or failed(why). A
     failure keeps what was read. The job's time limit passes. A track's read stops after READ_WALL seconds. The set
     capped gets the position of each track whose read stopped there, or whose Cues list cap blocks or more. The set bad
@@ -1357,7 +1357,7 @@ def sidecar_fix(sides, sync, apply, app, source, ends=None, timed=None, video=No
                     text = remux.set_ends(text, False, times or plan) if times or plan else text
                 except RuntimeError as ex:   # the alert says it plainly, and the decision log keeps the error
                     e["error"] = config.mask(str(ex))[:300]
-                    raise OSError(f"its new {'times' if times else 'ends'} do not fit its text") from None
+                    raise OSError(str(ex) if decide.stop_line(str(ex)) else f"its new {'times' if times else 'ends'} do not fit its text") from None
                 text = remux.srt_moved(text, fix) if fix and not times else text
                 data = bom + text.encode(code, "surrogatepass")
             remux.new_tmp(tmp, st)
@@ -1489,8 +1489,11 @@ def side_rename(s, b):
 
 def left_of(ex):
     """{"left": why a sidecar change failed, in plain words for the alert}. An OSError that names its reason in this
-    code's words has no errno, and its words stay. Every other error leaves "the new file couldn't be written", and
-    "error" keeps the error for the decision log."""
+    code's words has no errno, and its words stay. A stop of mkvmerge reads "mkvmerge stops reading them at line N",
+    see decide.stop_line(). Every other error leaves "the new file couldn't be written". "error" keeps the error of
+    both for the decision log."""
+    if type(ex) is OSError and ex.errno is None and (n := decide.stop_line(str(ex))):
+        return {"left": f"mkvmerge stops reading them at line {n}", "error": config.mask(str(ex))[:300]}
     if type(ex) is OSError and ex.errno is None:
         return {"left": config.mask(str(ex))[:200]}
     return {"left": "the new file couldn't be written", "error": config.mask(f"{type(ex).__name__}: {ex}")[:300]}

@@ -1848,6 +1848,15 @@ KEPT_OUT = {
            lambda names, n: f"AMG can't tell the character set of {names}."),
 }
 kept_out = lambda why: why if why in KEPT_OUT else None   # the key of the row of KEPT_OUT of the reason why
+SRT_STOP = re.compile(r"mkvmerge stops reading .+ at line (\d+)")   # the words of srt_read()'s stop, see proof.misread() and remux.set_ends()
+
+
+def stop_line(why):
+    """The line, from 1, where mkvmerge stops reading a SubRip text when the reason why says so, else None. The notice
+    of a sidecar that a conversion left out and the sentence of a sidecar that kept its old times name it, see
+    report.unreadable() and subtitles.sidecar_fix()."""
+    m = SRT_STOP.fullmatch(why) if isinstance(why, str) else None
+    return int(m[1]) if m else None
 
 
 def ass_text(lines):
@@ -2027,7 +2036,10 @@ def cue_blocks(b, tracks, cap):
     the order mkvmerge and ffmpeg write them, and a CueDuration after them when there is one. mkvmerge and ffmpeg write
     one for each subtitle block. An entry in another shape is left out. So is a second entry of one track for one
     block, at the same Cluster position and position inside it. A track's entries so never depend on the entries of
-    another track, or on the tracks a call asks for."""
+    another track, or on the tracks a call asks for. Each track's entries come in file order, by Cluster position and
+    then by position inside the Cluster. The Cues list the cue points by time, and mkvmerge 102 may list the entries of
+    blocks that start together in another order than the blocks. A plan of new times then pairs each cue with its
+    block, as the proof and mkvextract read the blocks, see remux.time_plan()."""
     # ponytail: a byte search. A muxer that writes the elements in another order or size gives no entries, so no answer.
     out, seen = {n: [] for n in tracks if 0 < n < 128}, set()
     if not out:
@@ -2042,7 +2054,7 @@ def cue_blocks(b, tracks, cap):
             out[n].append((*at, int.from_bytes(b[d[1]:d[1] + d[2]], "big") if d and d[2] and d[1] + d[2] <= len(b) else None))
             if all(len(v) >= cap for v in out.values()):
                 break
-    return {n: v for n, v in out.items() if v}
+    return {n: sorted(v) for n, v in out.items() if v}   # (Cluster position, position inside it) is unique to a block
 
 
 def block_frame(b, number):

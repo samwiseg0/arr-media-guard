@@ -341,7 +341,8 @@ same sentence. The decision line keeps its error in `subremux.result`. A skip ke
 a second hard link. A timing alert of an apply with a sentence of a failed remux has the title "Rewrite failed", and
 that sentence comes first, see `report.failed_write()`. A skip and a dry run keep "Subtitles out of sync".
 A sidecar whose new times do not fit its text says so in `left`, and keeps the error in `error`, see
-`subtitles.sidecar_fix()`. A fix with a ratio names the offset at the start and at the end of the file, see
+`subtitles.sidecar_fix()`. When mkvmerge stops reading its text, `left` names the line, as "mkvmerge stops reading
+them at line 10550", see `decide.stop_line()`. A fix with a ratio names the offset at the start and at the end of the file, see
 `report.at_end()`. The end comes from the fix and the file's length. A `check_times` sentence, and an `off` sentence
 with `would`, carry that length as `duration`. A change post reads it from the record's `file_duration`. An offset under
 0.05 seconds reads "in sync", see `report.about()`.
@@ -3019,8 +3020,8 @@ The read language is a signal, never an authority.
 
 **The read.** mkvmerge and ffmpeg write a cue entry for every subtitle block. `subtitle_read()` reads
 the Cues, which the header check has read just before. It finds the entries of the wanted tracks by
-their bytes, so it never walks the other cue points. It then reads each block by its entry, with one
-small unbuffered read, and stops at the verdict or after 200 blocks. It never reads a Cluster in full,
+their bytes, so it never walks the other cue points. It then reads each block by its entry, in file
+order, with one small unbuffered read, and stops at the verdict or after 200 blocks. It never reads a Cluster in full,
 so the cost does not grow with the file size. A track with no cue entries, or with a content encoding
 other than zlib, gets no answer. So does a file from a muxer that writes its cue entries in another
 order or size than mkvmerge and ffmpeg. The decision log holds each answer in `read`.
@@ -3207,7 +3208,9 @@ track N of the original file and each sidecar by its name, with the file that ho
 conversion left beside the video as it is goes by its name alone, see "Conversion". Its charset is unknown, mkvmerge
 reads it otherwise than a player shows it, or it holds ASS or SSA text under a .srt name. Its own file still holds its
 bytes. Several such sidecars share one pair of sentences, and then a sentence per reason names them. `decide.KEPT_OUT`
-holds one row per reason: the words of its decision line and its sentences in the notice. When AMG reads
+holds one row per reason: the words of its decision line and its sentences in the notice. A sidecar that mkvmerge stops
+reading gets a sentence of its own instead, with the line: "mkvmerge stops reading the file at line 10550, so the MKV
+would lose every line after it", see `decide.stop_line()`. When AMG reads
 each sidecar of the alert well, and mkvmerge misreads it, the title is "Subtitles left out of the MKV". The alert marker
 keys on the kind
 `unreadable`, see `logs.alert()`. A conversion's alert
@@ -3845,7 +3848,11 @@ that hearing of a library would take weeks.
   in start order. `align.ends()` gives the ends, from the flash ends when there are any. A built-in SubRip, ASS or SSA
   track gets one plan of new times for every line, with its flash ends. `resub()` writes it through the text round
   trip of the flash fix, and no fix moves it again (`subtitle_blocks_retimed`). The proof holds each start and end to
-  the plan. A sidecar is written
+  the plan, and pairs each line of the plan with the block in its place in file order. The read of the lines takes the
+  cue entries of a track in the order of their blocks, because mkvmerge 102 can list the cue points of lines that
+  start together in another order. Each line of the plan keeps its text. The proof refuses a line whose block holds
+  another text, and so does the SubRip packet writer, `remux.srt_track()`. Lines that start and end together differ
+  only in their text. A sidecar is written
   again with the plan when its text gives the lines the word check read. A WebVTT track is never rewritten, so its
   moves only report.
 

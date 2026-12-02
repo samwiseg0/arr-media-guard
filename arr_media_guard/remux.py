@@ -3,7 +3,7 @@
 """The remuxes that replace a Matroska file, the header repair and the subtitle remux, and the swap they share."""
 import collections, contextlib, filecmp, fractions, hashlib, itertools, math, mmap, os, re, shutil, signal, subprocess, threading, time
 
-from . import align, checks, config, decide, ff, logs, matroska, proof, runner, subsync, vault
+from . import align, checks, config, decide, ff, logs, matroska, proof, runner, subsync, subtitles, vault
 
 
 # The track properties a remux must keep, with the Matroska default of each. tracks_fault() holds the uid and the BCP 47 tag too.
@@ -1319,7 +1319,8 @@ def srt_packets(path, j, tid):
 def srt_track(path, j, tid, plan, raw):
     """Write raw, a Matroska file of SubRip track tid of path alone, each packet as it is at the new times of plan, a
     time_plan() or a flash_plan(). srt_packets() gives the time, the end and the bytes of each packet. A packet pairs
-    with the plan by its place, and it must have the plan's old start and end, as in set_ends(). Raises when a packet
+    with the plan by its place, and it must have the plan's old start and end, as in set_ends(), and its text, as
+    subtitles.cue_text() reads it. Lines that start and end together differ only in their text. Raises when a packet
     finds no pair, or when a new start lies before the one of the packet before it. mkvmerge's SubRip reader drops the
     blank lines at the start of a cue, and mkvmerge 8 stored them as line breaks, so such a packet cannot go back
     through a SubRip text."""
@@ -1327,10 +1328,12 @@ def srt_track(path, j, tid, plan, raw):
     plan = [p if len(p) == 5 else (*p[:3], p[0], p[3]) for p in plan]   # a flash_plan() keeps each start
     if len(packets) != len(plan):
         raise RuntimeError(f"the track holds {len(packets)} cues, and the plan {len(plan)}")
-    for n, ((start, end, _), (s, _, e, a, _)) in enumerate(zip(packets, plan), 1):
+    for n, ((start, end, b), (s, t, e, a, _)) in enumerate(zip(packets, plan), 1):
         if abs(proof.us(start) - proof.us(s)) > 1500 or abs(proof.us(end) - proof.us(e)) > 2000:
             raise RuntimeError(f"cue {n} runs {start:.3f} to {end:.3f} s, and the plan's {s:.3f} to {e:.3f} s, so its end is not known"
                                if abs(proof.us(start) - proof.us(s)) <= 1500 else f"cue {n} starts at {start:.3f} s, and the plan's at {s:.3f} s")
+        if subtitles.cue_text(b, "S_TEXT/UTF8") != t:
+            raise RuntimeError(f"cue {n} holds another text than the plan's cue {n}")
         if n > 1 and a < plan[n - 2][3]:
             raise RuntimeError(f"cue {n} would start at {a:.3f} s, before the cue before it")
     el = lambda i, b: i.to_bytes((i.bit_length() + 7) // 8, "big") + (1 << 56 | len(b)).to_bytes(8, "big") + b   # an EBML element, its size in 8 bytes
@@ -1988,7 +1991,7 @@ def resub(path, j, st, apply, fixes, drop=(), ends=None, timed=None, recode=None
             refused, info["proof"] = proof.prove(path, tmp, [], folder, dropped=gone, absolute=True,
                                                  retimed={kept.index(i): f for i, f in fixes.items() if i not in timed},
                                                  ended={kept.index(i): [e for _, _, _, e in plan] for i, plan in ends.items() if i not in timed},
-                                                 timed={kept.index(i): [(a, e) for _, _, _, a, e in plan] for i, plan in timed.items()},
+                                                 timed={kept.index(i): [(a, e, t) for _, t, _, a, e in plan] for i, plan in timed.items()},
                                                  recoded={kept.index(i): cues for i, (_, cues) in repairs.items()})
             fault = refused and refused[1]
         if not fault and head:

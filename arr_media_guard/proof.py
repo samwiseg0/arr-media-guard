@@ -3,7 +3,7 @@
 """The packet proof of a conversion and the damage checks of its original."""
 import array, collections, concurrent.futures, contextlib, fractions, hashlib, heapq, itertools, json, os, re, shutil, subprocess, threading, uuid
 
-from . import checks, cli, config, content, convert, decide, ff, matroska, mp4, runner, subsync, ts
+from . import checks, cli, config, content, convert, decide, ff, matroska, mp4, runner, subsync, subtitles, ts
 
 
 PROOF_RATE = 10e6         # bytes a second a proof read must reach at least, else it times out
@@ -279,7 +279,7 @@ def spu_masked(b):
     return bytes(b), delays
 
 
-def packet_hashes(path, maps, bsf, texts, folder, timeout, raw=False, opts=(), nul=(), crlf=(), end_nul=(), spu=(), genpts=False):
+def packet_hashes(path, maps, bsf, texts, folder, timeout, raw=False, opts=(), nul=(), crlf=(), end_nul=(), spu=(), genpts=False, keep=()):
     """One read of path through ffmpeg with -c copy, -copyinkf and -copyts. No stream is decoded, only timed text becomes
     SubRip. -copyinkf keeps the frames before the first keyframe, which a copy drops by default in both files.
     With raw True the text streams are SubRip already and their packets are written as they are, because ffmpeg's
@@ -297,12 +297,13 @@ def packet_hashes(path, maps, bsf, texts, folder, timeout, raw=False, opts=(), n
     only lose that NUL byte, as mkvmerge drops it from a track it copies, see remux.resub() and docs/design.md, "SubRip
     cues in a remux". spu lists VobSub streams of maps whose packets count as spu_masked() gives them, their delays in
     spu. crlf lists the stream indexes of maps whose packets count each CR LF as one LF before their md5 counts, in the
-    same way, after the NUL cut of end_nul. mkvmerge may store a line break of a SubRip cue either way.
+    same way, after the NUL cut of end_nul. mkvmerge may store a line break of a SubRip cue either way. keep lists text
+    streams of maps whose packets the result holds as they are in data, for the text check of a time plan, see prove().
     Returns ({stream index: count (packets with data), empty (packets without), bytes, digest (sha256 over their md5s),
     start and end in seconds, times (the time of each packet with data, in file order), ends (its time plus its
     duration), md5s (their md5s, 16 bytes each) and sizes, for a stream of nul or end_nul nul_cut and read_order, the
     counts of packets that lost a NUL and took another ReadOrder, and for a stream of crlf
-    raw_md5s, the md5s of its packets before the CR LF step}, {stream index in texts: its SubRip text}). A timeout
+    raw_md5s, the md5s of its packets before the CR LF step, and for a stream of keep data}, {stream index in texts: its SubRip text}). A timeout
     raises, and an ffmpeg error raises ReadFailed. A read whose only errors come from a subtitle decoder raises RuntimeError, see
     SUB_DECODER."""
     out, argv = os.path.join(folder, uuid.uuid4().hex), ["ionice", "-c3", "nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-copyts", *opts,
@@ -311,7 +312,7 @@ def packet_hashes(path, maps, bsf, texts, folder, timeout, raw=False, opts=(), n
     if maps:
         argv += [a for i in maps for a in ("-map", f"0:{i}")] + ["-c", "copy", "-copyinkf"]   # frames before the first keyframe too
         argv += [a for k, i in enumerate(maps) if bsf.get(i) for a in (f"-bsf:{k}", bsf[i])] + ["-f", "framemd5", out]
-    raw_of = {i: os.path.join(folder, f"{uuid.uuid4().hex}.bin") for i in (*nul, *end_nul, *spu, *crlf) if i in maps}   # those packets as they are
+    raw_of = {i: os.path.join(folder, f"{uuid.uuid4().hex}.bin") for i in (*nul, *end_nul, *spu, *crlf, *keep) if i in maps}   # those packets as they are
     for i, f in raw_of.items():
         argv += ["-map", f"0:{i}", "-c", "copy", "-copyinkf", "-f", "data", f]
     for i, f in srt.items():
@@ -342,12 +343,15 @@ def packet_hashes(path, maps, bsf, texts, folder, timeout, raw=False, opts=(), n
                                                "start": None, "end": None, "times": [], "ends": [], "md5s": bytearray(), "sizes": array.array("L"),
                                                **(dict(nul_cut=0, read_order=0) if maps[k] in data and maps[k] in (*nul, *end_nul) else {}),
                                                **({"raw_md5s": bytearray()} if maps[k] in data and maps[k] in crlf else {}),
-                                               **({"spu": []} if maps[k] in data and maps[k] in spu else {})})
+                                               **({"spu": []} if maps[k] in data and maps[k] in spu else {}),
+                                               **({"data": []} if maps[k] in data and maps[k] in keep else {})})
                 if size and maps[k] in data:   # the packet as it is, then as the text round trip gives it
                     b, at[maps[k]] = data[maps[k]][at[maps[k]]:at[maps[k]] + size], at[maps[k]] + size
                     if hashlib.md5(b).hexdigest() != p[5]:
                         raise ReadFailed(path, f"the packets ffmpeg wrote of stream {maps[k]} differ from the ones it hashed")
                     c = b   # the packet as the rules below change it, in their order
+                    if maps[k] in keep:
+                        s["data"].append(b)
                     if maps[k] in spu:
                         c, delays = spu_masked(b)
                         p[5] = hashlib.md5(c).hexdigest()
@@ -809,8 +813,9 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
     compare each start with the video's, so a remux that moved every stream would pass them. ended maps the k-th
     subtitle stream of src to the planned end of each of its packets, in seconds, from the flash fix: its packets and
     starts must match as before, and each end must be the planned one, moved by its fix when it is retimed too. timed
-    maps the k-th subtitle stream of src to [(start, end)] of each of its packets in seconds, from a time plan of
-    remux.time_plan(): its packets must match, and each start and end must be the planned one within TIME_SLACK. A
+    maps the k-th subtitle stream of src to [(start, end, text)] of each of its packets in seconds, from a time plan of
+    remux.time_plan(): its packets must match, each start and end must be the planned one within TIME_SLACK, and each
+    packet of src must hold the text of its row, as subtitles.cue_text() reads it. So a row pairs with its own cue. A
     stream in ended or timed whose original holds a cue with no duration is refused: its end is not known, and the
     plan's end for it is made up. An ASS stream in ended or timed comes back through mkvextract and mkvmerge, which
     drop the NUL byte HandBrake puts at the very end of each event. So each packet of the original that ends in a NUL
@@ -871,7 +876,8 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
         a_ = pool.submit(packet_hashes, src, [s["index"] for s, _ in packets], {i: f[0] for i, f in bsf.items() if f[0]},
                          [s["index"] for s, _ in text], folder, timeout, raw=set(recoded), **({"nul": nul} if nul else {}),
                          **({"end_nul": end_nul} if end_nul else {}), **({"spu": spu} if spu else {}),
-                         **({"crlf": crlf} if crlf else {}), **({"genpts": True} if fam == "mpeg" else {}))
+                         **({"crlf": crlf} if crlf else {}), **({"genpts": True} if fam == "mpeg" else {}),
+                         **({"keep": list(planned)} if planned else {}))
         b_ = pool.submit(packet_hashes, tmp, [t["index"] for _, t in packets], {t["index"]: bsf[s["index"]][1] for s, t in packets
                                                                                  if bsf.get(s["index"], ("", ""))[1]},
                          [t["index"] for _, t in text] + [t["index"] for s, t, sc in pairs if sc], folder, timeout, raw=True,
@@ -970,7 +976,7 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
             xt, xs = [None if t is None else to(t) for t in xt], to(xs)
             proof[-1].update(retimed=fx, start=[round(xs - va, 3), proof[-1]["start"][1]])
         if s["index"] in planned:   # the times of the plan
-            xt = [a for a, _ in planned[s["index"]]]
+            xt = [a for a, _, _ in planned[s["index"]]]
             xs = min(xt, default=xs)
             proof[-1]["start"][0] = round(xs - va, 3)
         if s["codec_type"] != "subtitle" and x["count"] == y["count"] + 1 and x.get("but_last") == y["digest"]:   # mkvmerge drops a cut last frame
@@ -1111,10 +1117,16 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
                 why = f"stream {name} ({s['codec_name']}) stops cue {(cue or 0) + 1} at another time than the fix gives"
         if not why and s["index"] in planned:   # a time plan: each start and end as planned
             want, got = planned[s["index"]], list(zip(y.get("times") or [], y.get("ends") or []))
-            cue = next((k for k, ((a, e), (p, q)) in enumerate(zip(want, got)) if None in (p, q) or max(abs(us(a - p)), abs(us(e - q))) > us(TIME_SLACK)), None)
-            if len(want) != len(got) or cue is not None:
-                why = (f"stream {name} holds {len(got)} timed cues, and the plan {len(want)}" if cue is None else
-                       f"stream {name} times cue {cue + 1} {secs(got[cue][0])} to {secs(got[cue][1], ' s')}, and the plan {want[cue][0]:.3f} to {want[cue][1]:.3f} s")
+            codec = "S_TEXT/ASS" if s["codec_name"] in ("ass", "ssa") else "S_TEXT/UTF8"   # cue_text() reads SSA as ASS
+            texts = [subtitles.cue_text(b, codec) for b in x.get("data") or []]   # the cues of src in file order
+            said = next((k for k, (_, _, t) in enumerate(want) if k >= len(texts) or texts[k] != t), None)
+            cue = next((k for k, ((a, e, _), (p, q)) in enumerate(zip(want, got)) if None in (p, q) or max(abs(us(a - p)), abs(us(e - q))) > us(TIME_SLACK)), None)
+            if len(want) != len(got):
+                why = f"stream {name} holds {len(got)} timed cues, and the plan {len(want)}"
+            elif said is not None:   # the row of another cue, as a read in another order than the blocks gives it
+                why = f"cue {said + 1} of stream {name} holds another text than the plan's cue {said + 1}"
+            elif cue is not None:
+                why = f"stream {name} times cue {cue + 1} {secs(got[cue][0])} to {secs(got[cue][1], ' s')}, and the plan {want[cue][0]:.3f} to {want[cue][1]:.3f} s"
             proof[-1]["timed"] = len(want)
         if not why and fam == "avi" and s["codec_type"] == "audio":
             proof[-1]["times"] = {"checked": False, "why": "AVI keeps no audio times"}

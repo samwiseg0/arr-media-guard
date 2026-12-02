@@ -163,7 +163,8 @@ language in the file name, when the text looks right in it. Else the character s
 reads the sidecar in the set AMG found, and a conversion puts it into the new file with the right characters. A
 conversion leaves a sidecar with an unknown set beside the new file as it is, and the alert says so. The subtitle check
 skips it. A conversion also leaves a sidecar beside the new file as it is when mkvmerge would lose some of its lines or
-show them wrong. One such sidecar has a line with no blank line before the next line's number. AMG gives such a
+show them wrong. When mkvmerge stops reading the sidecar, the alert names the line. One such sidecar has a line with
+no blank line before the next line's number. AMG gives such a
 sidecar beside an MKV no new times either, when a player shows that next line at its own time, and the alert says
 why. A sidecar named .srt that holds ASS or SSA text stays beside the new file too, and the alert says so.
 

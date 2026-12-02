@@ -241,6 +241,18 @@ FINDINGS = [
       "result": "subtitle remux failed: mkvmerge exited 2"}]}, "Rewrite failed", "amber", "The Spanish subtitles (track 2) need new times, but "
      "rewriting the file failed. The original file was not changed. The English subtitles (track 1) flash by too fast to read. Half the lines "
      "show for 0.25 s or less. SUBTITLES is set to check, so they were left as they are."),
+    # A sidecar that mkvmerge stops reading names the line, as each such sidecar does among several.
+    ({"kind": "unreadable", "container": "MP4/QuickTime", "tracks": {"Film A (1979).srt": {"unread": "mkvmerge stops reading it at line 10550"}}},
+     "Subtitles left out of the MKV", "amber", "Converted the MP4/QuickTime file to MKV. The subtitles in Film A (1979).srt can't go into the MKV "
+     "as they are, because mkvmerge stops reading the file at line 10550, so the MKV would lose every line after it. The conversion to MKV left "
+     "them out, and the file was left beside the video as it is."),
+    ({"kind": "unreadable", "container": "AVI", "tracks": {"Film A (1979).1.srt": {"unread": "mkvmerge drops 2 of its cues"},
+                                                         "Film A (1979).2.srt": {"unread": "mkvmerge stops reading it at line 7"},
+                                                         "Film A (1979).3.srt": {"unread": "mkvmerge stops reading it at line 12"}}},
+     "Subtitles left out of the MKV", "amber", "Converted the AVI file to MKV. The subtitles in 3 files can't go into the MKV as they are. The "
+     "conversion to MKV left them out, and the files were left beside the video as they are. For Film A (1979).2.srt, mkvmerge stops reading the "
+     "file at line 7, so the MKV would lose every line after it. For Film A (1979).3.srt, mkvmerge stops reading the file at line 12, so the MKV "
+     "would lose every line after it. The MKV would lose some of the lines of Film A (1979).1.srt or show them wrong."),
 ]
 
 # (action, the end it gives the title of broken audio, its text). Each text ends with the restore, see restored().

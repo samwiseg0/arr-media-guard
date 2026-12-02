@@ -10837,7 +10837,7 @@ def test_a_sidecar_mkvmerge_misreads_stays_beside_the_file_as_it_is(env, monkeyp
     of the cue before, it stops reading at a number line with no timing line, and it cannot identify a file whose
     first number holds 10 characters. The conversion leaves each out. Each stays beside the new
     file byte for byte, and the decision line and the unreadable notice say why. The notice says its two sentences
-    once, and its title names what happened, as AMG reads each file well. A sidecar that is also timed for another cut
+    once, and names the line where mkvmerge stops. Its title names what happened, as AMG reads each file well. A sidecar that is also timed for another cut
     gives that reason, and the notice leaves it out."""
     mp4, mkv = mp4_import(env, monkeypatch, sidecars=(".en.srt",))
     t = lambda a, b: f"00:00:{a:02d},000 --> 00:00:{b:02d},000"
@@ -10858,8 +10858,9 @@ def test_a_sidecar_mkvmerge_misreads_stays_beside_the_file_as_it_is(env, monkeyp
     assert sorted(os.listdir(os.path.dirname(mkv))) == sorted([base + ".mkv", *(base + ext for ext in raws)])
     assert all(open(mkv[:-4] + ext).read() == raw for ext, raw in raws.items())
     assert rec["alerts"] == ["unreadable: Converted the MP4/QuickTime file to MKV. The subtitles in 4 files can't go into the MKV as they are. The "
-                             "conversion to MKV left them out, and the files were left beside the video as they are. The MKV would lose some "
-                             f"of the lines of {base}.1.srt, {base}.2.srt, {base}.3.srt and {base}.4.srt or show them wrong."], rec["alerts"]
+                             f"conversion to MKV left them out, and the files were left beside the video as they are. For {base}.3.srt, mkvmerge "
+                             "stops reading the file at line 6, so the MKV would lose every line after it. The MKV would lose some of the lines "
+                             f"of {base}.1.srt, {base}.2.srt and {base}.4.srt or show them wrong."], rec["alerts"]
     titles = [b["embeds"][0]["title"] for m, u, b in env["http"] if m == "POST" and "embeds" in b]
     assert titles == ["Subtitles left out of the MKV"], titles
 
@@ -14018,7 +14019,7 @@ def test_each_time_slack_compare_takes_exactly_2_ms(monkeypatch, tmp_path, check
     monkeypatch.setattr(hook, "ff_streams", lambda p: ("matroska,webm", streams, 20.0))
     video = {"count": 10, "empty": 0, "digest": "v", "start": 0.0, "end": 20.0, "times": [2.0 * i for i in range(10)]}
     starts = [1.980, 5.0, 9.0]
-    old = {"count": 3, "empty": 0, "digest": "s", "start": 1.980, "end": 10.0, "times": starts, "ends": [2.980, 6.0, 10.0]}
+    old = {"count": 3, "empty": 0, "digest": "s", "start": 1.980, "end": 10.0, "times": starts, "ends": [2.980, 6.0, 10.0], "data": [b"a", b"b", b"c"]}
     at = {0.002: (1.982, 2.982), 0.003: (1.983, 2.983)}[moved]   # literals: a sum would land on another float
     new = dict(old, ends=[at[1], 6.0, 10.0]) if check == "ended" else dict(old, times=[at[0], 5.0, 9.0])
     kw = {}
@@ -14026,7 +14027,7 @@ def test_each_time_slack_compare_takes_exactly_2_ms(monkeypatch, tmp_path, check
         old = dict(old, count=4, digest="s+", but_first="s", first=10, first_pts=0.0, times=[0.0] + starts, start=0.0)
         new = dict(new, start=at[0])
     else:
-        kw = {"ended": {0: old["ends"]}} if check == "ended" else {"timed": {0: [(t, t + 1) for t in starts]}}
+        kw = {"ended": {0: old["ends"]}} if check == "ended" else {"timed": {0: [(t, t + 1, x) for t, x in zip(starts, "abc")]}}
     monkeypatch.setattr(hook, "packet_hashes", lambda path, maps, bsf, texts, folder, timeout, raw=False, opts=(), **k:
                         ({0: video, 1: old if path.endswith(".src") else new}, {}))
     fake_places(monkeypatch)
@@ -19567,15 +19568,21 @@ def test_resub_keeps_a_cue_moved_before_0_at_0(pic_mkv, tmp_path, settings, tid)
     assert got == [(pytest.approx(a, abs=0.0015), pytest.approx(b, abs=0.0015), t) for a, b, t in sorted((x[3], x[4], x[1]) for x in plan)], got[:4]
 
 
+def with_texts(path, plan):
+    """The rows [(start, end, text)] of plan [(start, end)] for prove(), each with the text of the cue of track s1 of
+    path in its place."""
+    return [(a, b, t) for (a, b), (_, _, t) in zip(plan, hook.subtitle_cues(path, REAL_MKVMERGE(path), {"s1"})["s1"])]
+
+
 def test_the_proof_holds_each_start_and_end_to_the_time_plan(pic_mkv, tmp_path):
     """One cue 10 ms off the plan, at its start or at its end, refuses the file. A cue end is no packet refusal, so no
     stream."""
     src = str(pic_mkv / "flash.mkv")
-    plan = [(2.0 * i, 2.0 * i + 0.138) for i in range(1, 21)]
+    plan = with_texts(src, [(2.0 * i, 2.0 * i + 0.138) for i in range(1, 21)])
     refused, proof = hook.prove(src, src, [], str(tmp_path), timed={0: plan})
     assert refused is None and [e.get("timed") for e in proof if e["stream"] == "subtitle 2"] == [20]
     for k, (a, b) in ((2, (6.01, 6.138)), (7, (16.0, 16.148))):
-        stream, why = hook.prove(src, src, [], str(tmp_path), timed={0: plan[:k] + [(a, b)] + plan[k + 1:]})[0]
+        stream, why = hook.prove(src, src, [], str(tmp_path), timed={0: plan[:k] + [(a, b, plan[k][2])] + plan[k + 1:]})[0]
         assert stream is None and why == f"stream subtitle 2 times cue {k + 1} {plan[k][0]:.3f} to {plan[k][1]:.3f} s, and the plan {a:.3f} to {b:.3f} s", why
     assert "holds 20 timed cues, and the plan 19" in proved(src, src, [], str(tmp_path), timed={0: plan[:19]})[0]
 
@@ -19619,14 +19626,14 @@ def hb_base(tmp_path_factory):
 def hb_mkv(path, base, packets, private=HB_HEAD, ms=lambda i: 0, length=1500, cues=True, codec=b"S_TEXT/ASS"):
     """A Matroska file at path with the video and audio of base and one text track of codec, by default ASS, of codec
     private data private (None for none) and of packets, the bytes of the event that starts at 2 s, 4 s and so on, ms(i)
-    ms later, each length ms long. The track alone is written by hand, one Cluster an event, and ffmpeg copies it beside
+    ms later, each length ms long, or length(i) ms. The track alone is written by hand, one Cluster an event, and ffmpeg copies it beside
     base's streams, so the file gets Cues. With cues False, each Cues entry of the track names track 9 instead, so no
     entry indexes it."""
     u = lambda i, v, n=4: el(i, v.to_bytes(n, "big"))
     head = el(0x1A45DFA3, u(0x4286, 1, 1) + u(0x42F7, 1, 1) + u(0x42F2, 4, 1) + u(0x42F3, 8, 1) + el(0x4282, b"matroska") + u(0x4287, 4, 1)
               + u(0x4285, 2, 1))
     track = el(0xAE, u(0xD7, 1, 1) + u(0x73C5, 1) + u(0x83, 0x11, 1) + el(0x86, codec) + (el(0x63A2, private) if private is not None else b"") + el(0x22B59C, b"eng"))
-    clusters = b"".join(el(0x1F43B675, u(0xE7, 2000 * i + ms(i)) + el(0xA0, el(0xA1, b"\x81\x00\x00\x00" + data) + u(0x9B, length)))
+    clusters = b"".join(el(0x1F43B675, u(0xE7, 2000 * i + ms(i)) + el(0xA0, el(0xA1, b"\x81\x00\x00\x00" + data) + u(0x9B, length(i) if callable(length) else length)))
                         for i, data in enumerate(packets, 1))
     raw = f"{path}.track.mkv"
     with open(raw, "wb") as f:
@@ -19800,6 +19807,110 @@ def test_resub_times_a_handbrake_ass_track_with_skipped_read_orders_and_end_spac
     assert [(a, b, t) for a, b, t in got] == [(pytest.approx(x[3], abs=0.0015), pytest.approx(x[4], abs=0.0015), x[1]) for x in plan], got[:6]
 
 
+TIED_MS = lambda i: -2000 * (i - 3) if 3 <= i <= 5 else 0   # events 3, 4 and 5 start at 6 s
+TIED_LENGTH = lambda i: {3: 3000, 4: 900, 5: 2000}.get(i, 1500)   # and end at 9.0 s, 6.9 s and 8.0 s
+
+
+def cues_out_of_order(path, number, ms):
+    """Write the cue entries of track number at ms ms in the reverse order of their blocks, as mkvmerge 102 can list the
+    cue points of blocks that start together. Each entry keeps its bytes and its size, so the file stays valid."""
+    d = hook.arr_decide
+    data = bytearray(open(path, "rb").read())
+    cues = d.element(data, data.rindex(b"\x1c\x53\xbb\x6b"))   # ffmpeg writes the Cues after the Clusters, the SeekHead names them first
+    spans, p = [], cues[1]   # (start, end) of each entry of the track at ms
+    while p < cues[1] + cues[2]:
+        point = d.element(data, p)
+        kids, q = [], point[1]
+        while q < point[1] + point[2]:
+            e = d.element(data, q)
+            kids.append((q, *e))
+            q = e[1] + e[2]
+        if any(i == d.CUETIME and int.from_bytes(data[s:s + n], "big") == ms for _, i, s, n in kids):
+            spans += [(at, s + n) for at, i, s, n in kids if i == d.CUETRACKPOS and
+                      next(int.from_bytes(data[c[1]:c[1] + c[2]], "big") for c in d.children(data, s, s + n) if c[0] == d.CUETRACK) == number]
+        p = point[1] + point[2]
+    assert len(spans) > 1 and len({b - a for a, b in spans}) == 1, spans
+    parts = [bytes(data[a:b]) for a, b in spans]
+    for (a, b), part in zip(spans, reversed(parts)):
+        data[a:b] = part
+    open(path, "wb").write(data)
+
+
+def tied_mkv(path, base, codec, length=TIED_LENGTH):
+    """A file of hb_mkv() whose events 3, 4 and 5 start at 6 s, with different ends by default, and whose cue entries
+    list them in the reverse order of their blocks, see cues_out_of_order(). codec is "ass" or "srt". Each text holds a
+    comma, as the eight fields before the text of an ASS event do."""
+    if codec == "ass":
+        path = hb_mkv(path, base, hb_events(lambda i: b"Line %d, said" % i, nul=False), ms=TIED_MS, length=length)
+    else:
+        path = hb_mkv(path, base, [b"Line %d, said" % i for i in range(1, 21)], ms=TIED_MS, length=length, private=None, codec=b"S_TEXT/UTF8")
+    cues_out_of_order(path, 3, 6000)
+    return path
+
+
+@pytest.mark.parametrize("codec", ["ass", "srt"])
+def test_resub_times_tied_cues_whose_cue_entries_run_out_of_block_order(hb_base, tmp_path, settings, codec):
+    """Three lines start at 6 s with different ends, and the Cues list them in the reverse order of their blocks. The
+    read takes the blocks in file order, so the time plan pairs each line with its block, as the proof reads the new
+    file. Lines far from the moves keep their times, and each line its text."""
+    path = tied_mkv(tmp_path / "tied.mkv", hb_base, codec)
+    settings(keep_days=0)
+    j = REAL_MKVMERGE(path)
+    cues = hook.subtitle_cues(path, j, {"s1"})["s1"]
+    plan = hook.time_plan(cues, None, (), ass=codec == "ass", starts=starts_of(cues, 20.0, 30.0, 1.2))
+    _, result, info = hook.resub(path, j, os.stat(path), True, {}, (), None, {2: plan})
+    assert result == "subtitles remuxed" and all(e["match"] for e in info["proof"]), (result, info)
+    assert [(a, b, t) for a, b, t in cues[2:5]] == [(6.0, 9.0, "Line 3, said"), (6.0, 6.9, "Line 4, said"), (6.0, 8.0, "Line 5, said")], cues[2:5]
+    got = hook.subtitle_cues(path, REAL_MKVMERGE(path), {"s1"})["s1"]
+    assert [(a, b, t) for a, b, t in got] == [(pytest.approx(x[3], abs=0.0015), pytest.approx(x[4], abs=0.0015), x[1]) for x in plan], got[:6]
+
+
+def test_the_proof_refuses_a_time_swap_between_tied_cues(hb_base, tmp_path):
+    """The plan of tied cues pairs each with its block, so the proof passes the file as it is. A new file whose
+    packets keep their order, and where two tied lines with different text swap their ends, still refuses at the first
+    of them. A plan in the order of the Cues refuses at its text, before any time."""
+    src = tied_mkv(tmp_path / "src.mkv", hb_base, "ass")
+    plan = list(hook.subtitle_cues(src, REAL_MKVMERGE(src), {"s1"})["s1"])
+    assert hook.prove(src, src, [], str(tmp_path), timed={0: plan})[0] is None
+    swap = lambda i: {3: 900, 4: 3000}.get(i, TIED_LENGTH(i))   # Line 3 ends at 6.9 s, Line 4 at 9.0 s
+    tmp = hb_mkv(tmp_path / "tmp.mkv", hb_base, hb_events(lambda i: b"Line %d, said" % i, nul=False), ms=TIED_MS, length=swap)
+    for rows, why in ((plan, "stream subtitle 2 times cue 3 6.000 to 6.900 s, and the plan 6.000 to 9.000 s"),
+                      (plan[:2] + plan[2:5][::-1] + plan[5:], "cue 3 of stream subtitle 2 holds another text than the plan's cue 3")):
+        assert hook.prove(src, tmp, [], str(tmp_path), timed={0: rows})[0] == (None, why)
+
+
+@pytest.mark.parametrize("codec", ["ass", "srt"])
+def test_the_proof_pairs_each_row_of_a_time_plan_with_the_text_of_its_cue(hb_base, tmp_path, codec):
+    """Three lines start and end together with other texts. A plan of their rows in the order of the Cues holds the
+    times of each packet in its place, so only the text of each pair refuses it."""
+    src = tied_mkv(tmp_path / "src.mkv", hb_base, codec, length=1500)
+    rows = list(hook.subtitle_cues(src, REAL_MKVMERGE(src), {"s1"})["s1"])
+    assert [r[:2] for r in rows[2:5]] == [(6.0, 7.5)] * 3 and hook.prove(src, src, [], str(tmp_path), timed={0: rows})[0] is None
+    assert hook.prove(src, src, [], str(tmp_path), timed={0: rows[:2] + rows[2:5][::-1] + rows[5:]})[0] == \
+        (None, "cue 3 of stream subtitle 2 holds another text than the plan's cue 3")
+
+
+@pytest.mark.parametrize("order", ["file", "cues"])
+def test_tied_srt_lines_with_one_end_carry_their_own_new_starts(hb_base, tmp_path, settings, order):
+    """Three SubRip lines start and end together with other texts, and the whole-file timing gives each its own start.
+    In file order each text carries the start the plan gave it. A plan in the order of the Cues pairs other texts with
+    the packets, so the packet writer refuses it and the file stays as it was."""
+    path = tied_mkv(tmp_path / "same.mkv", hb_base, "srt", length=1500)
+    settings(keep_days=0)
+    j = REAL_MKVMERGE(path)
+    cues = hook.subtitle_cues(path, j, {"s1"})["s1"]
+    cues = cues if order == "file" else cues[:2] + cues[2:5][::-1] + cues[5:]   # the read order of 2.24.1
+    plan = hook.time_plan(cues, None, (), starts={2: 5.0, 3: 5.4, 4: 5.8})
+    before = open(path, "rb").read()
+    _, result, info = hook.resub(path, j, os.stat(path), True, {}, (), None, {2: plan})
+    if order == "cues":
+        assert result == "subtitle remux failed: track 2: cue 3 holds another text than the plan's cue 3" and open(path, "rb").read() == before, result
+        return
+    assert result == "subtitles remuxed" and all(e["match"] for e in info["proof"]), (result, info)
+    got = {t: (round(a, 3), round(b, 3)) for a, b, t in hook.subtitle_cues(path, REAL_MKVMERGE(path), {"s1"})["s1"]}
+    assert [got[f"Line {i}, said"][0] for i in (3, 4, 5)] == [5.0, 5.4, 5.8], got
+
+
 @pytest.mark.parametrize("old, new, why", [
     (hb_event(3), hb_event(3, nul=False), None),
     (hb_event(3, b"Li\0ne"), hb_event(3, b"Li\0ne", nul=False), None),
@@ -19816,7 +19927,7 @@ def test_the_proof_cuts_one_nul_at_the_very_end_of_a_packet(hb_base, tmp_path, o
     byte beside it still fail."""
     src = hb_mkv(tmp_path / "src.mkv", hb_base, [hb_event(i) for i in (1, 2)] + [old] + [hb_event(i) for i in range(4, 21)])
     tmp = hb_mkv(tmp_path / "tmp.mkv", hb_base, [hb_event(i, nul=False) for i in (1, 2)] + [new] + [hb_event(i, nul=False) for i in range(4, 21)])
-    plan = [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 21)]
+    plan = with_texts(src, [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 21)])
     refused, proof = hook.prove(src, tmp, [], str(tmp_path), timed={0: plan})
     entry = next(e for e in proof if e["stream"] == "subtitle 2")
     if why is None:
@@ -19847,7 +19958,7 @@ def test_the_proof_takes_the_read_orders_of_the_round_trip(hb_base, tmp_path, ol
     time order keeps them. Two read orders swapped, skipped ones kept, a read order twice, a space dropped inside the
     text or at its end, a no-break space dropped and a space added still fail. KEEP_PACKETS keeps the end spaces."""
     src, tmp = hb_mkv(tmp_path / "src.mkv", hb_base, old), hb_mkv(tmp_path / "tmp.mkv", hb_base, new)
-    plan = [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 21)]
+    plan = with_texts(src, [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 21)])
     refused, proof = hook.prove(src, tmp, [], str(tmp_path), timed={0: plan})
     entry = next(e for e in proof if e["stream"] == "subtitle 2")
     if isinstance(want, tuple):
@@ -19913,23 +20024,26 @@ def test_resub_times_each_subrip_packet_as_it_is(hb_base, tmp_path, settings, cu
 def test_srt_track_pairs_each_packet_or_refuses(hb_base, tmp_path):
     """Each packet pairs with the plan by its place and must have the plan's old start within 1.5 ms. A file of another
     TimestampScale reads in its own time base. A new start of 1.005 s stays 1005 ms, which a float cut to whole ms makes
-    1004. The file names its MuxingApp and WritingApp, as RFC 9559 asks. Another count of cues, a start 2 ms off and a
-    new start before the one before it refuse."""
+    1004. The file names its MuxingApp and WritingApp, as RFC 9559 asks. Another count of cues, a start 2 ms off, a
+    new start before the one before it and a row of another text refuse. mkvmerge stores the line breaks of the other
+    file as CRLF, so each file takes the plan of its own read."""
     path = hb_mkv(tmp_path / "srt.mkv", hb_base, [srt_line(i) for i in range(1, 21)], private=None, codec=b"S_TEXT/UTF8")
     fine = str(tmp_path / "fine.mkv")   # 0.1 ms a tick
     REAL_RUN(["mkvmerge", "-q", "--timestamp-scale", "100000", "-o", fine, path], check=True)
     j = REAL_MKVMERGE(path)
-    plan = hook.time_plan(hook.subtitle_cues(path, j, {"s1"})["s1"], {"rate": "1/1", "offset": 0.995}, ())
+    plan_of = lambda src: hook.time_plan(hook.subtitle_cues(src, REAL_MKVMERGE(src), {"s1"})["s1"], {"rate": "1/1", "offset": 0.995}, ())
+    plan = plan_of(path)
     assert plan[0][3:] == (1.005, 2.505), plan[0]
     for src in (path, fine):
         ok = str(tmp_path / "ok.mkv")
-        hook.srt_track(src, j, 2, plan, ok)
+        hook.srt_track(src, j, 2, plan_of(src), ok)
         new = REAL_MKVMERGE(ok)
         assert [(a, b) for a, b, _ in hook.subtitle_cues(ok, new, {"s1"}, full=True)["s1"]] == [(x[3], x[4]) for x in plan], src
         assert {new["container"]["properties"][k] for k in ("muxing_application", "writing_application")} == {f"arr-media-guard {hook.config.VERSION}"}
     for bad, why in ((plan[:19], "the track holds 20 cues, and the plan 19"),
                      ([(2.002, *plan[0][1:])] + plan[1:], "cue 1 starts at 2.000 s, and the plan's at 2.002 s"),
-                     (plan[:1] + [(*plan[1][:3], 0.5, 1.0)] + plan[2:], "cue 2 would start at 0.500 s, before the cue before it")):
+                     (plan[:1] + [(*plan[1][:3], 0.5, 1.0)] + plan[2:], "cue 2 would start at 0.500 s, before the cue before it"),
+                     (plan[:4] + [(plan[4][0], "Line 6", *plan[4][2:])] + plan[5:], "cue 5 holds another text than the plan's cue 5")):
         with pytest.raises(RuntimeError, match=f"^{re.escape(why)}$"):
             hook.srt_track(path, j, 2, bad, str(tmp_path / "bad.mkv"))
 
@@ -19955,8 +20069,8 @@ def test_the_proof_takes_lf_for_crlf_in_a_subrip_packet(hb_base, tmp_path, old, 
     mk = lambda name, third, br: hb_mkv(tmp_path / name, hb_base, [srt_line(i, br) for i in (1, 2)] + [third] + [srt_line(i, br) for i in range(4, 21)],
                                          private=None, codec=b"S_TEXT/UTF8")
     src, tmp = mk("src.mkv", old, b"\n"), mk("tmp.mkv", new, b"\r\n" if why is None else b"\n")
-    plan = [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 21)]
-    given = {"timed": {0: plan}} if plan_of == "timed" else {"ended": {0: [e for _, e in plan]}} if plan_of else {}
+    plan = with_texts(src, [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 21)])
+    given = {"timed": {0: plan}} if plan_of == "timed" else {"ended": {0: [e for _, e, _ in plan]}} if plan_of else {}
     refused, proof = hook.prove(src, tmp, [], str(tmp_path), **given)
     entry = next(e for e in proof if e["stream"] == "subtitle 2")
     if why is None:
@@ -20186,6 +20300,39 @@ def test_a_sidecar_with_a_cue_only_a_player_reads_gets_no_new_times(tmp_path, se
     assert (e["action"], e["result"], e["to"]) == ("move", "renamed", to.name) and to.read_text() == glued and not side.exists(), e
 
 
+@pytest.mark.parametrize("how, needs, error", [("ends", "flash by too fast to read", "mkvmerge stops reading the extracted text at line 122"),
+                                               ("timed", "are out of sync", "mkvmerge stops reading the extracted text at line 122"),
+                                               ("fix", "are out of sync", "mkvmerge stops reading it at line 122")])
+def test_a_sidecar_cut_inside_a_cue_names_the_line_where_mkvmerge_stops(tmp_path, settings, monkeypatch, how, needs, error):
+    """The sidecar ends inside the timing line of its last cue, and mkvmerge stops reading it at that line. The
+    sidecar keeps its bytes, the decision log keeps the error, and the alert names the line. New ends, a time plan and
+    a plain offset fix say it the same way."""
+    video, side = tmp_path / "Film (2001).mkv", tmp_path / "Film (2001).en.srt"
+    fmt = lambda t: f"00:{int(t) // 60:02d}:{int(t) % 60:02d},{round(t * 1000) % 1000:03d}"
+    raw = "".join(f"{i + 1}\n{fmt(10.0 + 2 * i)} --> {fmt(10.1 + 2 * i)}\nLine {i}\n\n" for i in range(30)) + "31\n00:01:1"
+    side.write_text(raw)
+    settings(keep_days=7, log=str(tmp_path / "log.jsonl"), state_dir=str(tmp_path))
+    monkeypatch.setattr(hook, "originals_root", lambda p: str(tmp_path / ".kept"))
+    cues = [(a / 1000, b / 1000, t) for a, b, t in hook.srt_blocks(raw)]
+    fix = {"rate": "1/1", "offset": 1.0}
+    plan = {"ends": {"ends": {side.name: hook.flash_plan(cues)}}, "timed": {"timed": {side.name: hook.time_plan(cues, fix, ())}}}.get(how, {})
+    sync = {side.name: {"verdict": "match", "why": "", "timing": {"fix": fix if how == "fix" else None, "why": "a fix of +1.00 s"}}}
+    (e,) = hook.sidecar_fix({s["name"]: s for s in hook.sidecar_subs(str(video))}, sync, True, "radarr", "sub_time", **plan)
+    assert (e["result"], e["error"]) == ("left", error) and side.read_text() == raw, e
+    line = {"code": "sidecar_left", "name": e["name"], "why": e["why"], "left": e["left"], "action": e["action"]}
+    assert hook.unmarked(hook.sub_line(line, "done", {})) == (f"The subtitles in Film (2001).en.srt {needs}, but AMG didn't change them, because "
+                                                              "mkvmerge stops reading them at line 122.")
+
+
+def test_only_a_stop_of_mkvmerge_gives_its_line():
+    """The line comes only from the whole reason of a stop. Another reason with a line, a reason with more words around
+    the stop, and the unknown charset of a left-out sidecar give none."""
+    line = hook.arr_decide.stop_line
+    assert line("mkvmerge stops reading it at line 6") == 6 and line("mkvmerge stops reading the extracted text at line 10550") == 10550
+    assert [line(w) for w in ("mkvmerge reads the timing line at line 5 as text", "AMG reads the subtitle at line 5", True,
+                               "mkvmerge stops reading it at line 6 or 7", "so mkvmerge stops reading it at line 6")] == [None] * 5
+
+
 def test_set_ends_pairs_each_cue_by_its_old_end_too():
     """A cue pairs only when the text's end is the plan's old end within 2 ms. mkvextract cuts an ASS time to
     centiseconds, so an ASS end pairs when it is the old end cut that way."""
@@ -20227,7 +20374,7 @@ def test_resub_never_writes_made_up_ends_of_cues_with_no_duration(pic_mkv, tmp_p
     plan = hook.time_plan(cues, None, (), ass=case.startswith("ass"), starts=starts_of(cues, 0.0, 30.0, 0.7))
     if not case.endswith("_mid"):   # the last cue has no known end
         assert isinstance(cues, hook.Unended) and plan is None and cues[-1][:2] == (starts[-1], starts[-1]), cues
-        assert hook.prove(path, path, [], str(tmp_path), timed={0: [(s, e) for s, e, _ in cues]})[0] == \
+        assert hook.prove(path, path, [], str(tmp_path), timed={0: list(cues)})[0] == \
             (None, "the last cue of stream subtitle 2 has no duration in the original and no block after it, so its end is not known")
         return
     assert type(cues) is list and cues[1][:2] == (4.0, 9.0), cues   # the next cue's start
@@ -21712,7 +21859,7 @@ def test_the_proof_refuses_a_timed_cue_with_no_time(sync_mkv, tmp_path, monkeypa
     with no time is not known either."""
     src, tmp = str(sync_mkv / "f.mkv"), str(tmp_path / "t.mkv")
     shutil.copy(src, tmp)
-    plan = {0: [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 19)]}
+    plan = {0: with_texts(src, [(2.0 * i, 2.0 * i + 1.5) for i in range(1, 19)])}
     assert REAL_PROVE(src, tmp, [], str(tmp_path), absolute=True, timed=plan)[0] is None
     real = hook.stored_places
     lost = lambda st: {i: ([float("nan") if n == 2 else t for n, t in enumerate(v[0])], *v[1:]) if i == 2 else v for i, v in st.items()}
