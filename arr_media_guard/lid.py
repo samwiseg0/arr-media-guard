@@ -767,7 +767,8 @@ if __name__ == "__main__":
     # imports the package's subsync, and no module of the package hides a module of the venv.
     sys.path[0] = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     __package__ = "arr_media_guard"
-    from . import ff
-    ff.SAY = SAID.append
+    if "--fetch" not in sys.argv:   # the image fetches the model with lid.py alone, before it copies the package
+        from . import ff
+        ff.SAY = SAID.append
     lower_priority(WORD_THREADS if {"--words", "--langs", "--then-words", "--speech"} & set(sys.argv) else THREADS)
     sys.exit(main())

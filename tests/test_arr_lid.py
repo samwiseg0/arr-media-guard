@@ -774,3 +774,18 @@ def test_the_sweep_yields_between_groups_when_a_job_or_a_hearing_waits(monkeypat
         assert arr_lid.sweep("f.mkv", 0, [10.0, 70.0, 130.0], "eng", 2, gate=str(gate), queue=str(queue)).get("yielded") and len(calls) == 1
     calls.clear()
     assert "yielded" not in arr_lid.sweep("f.mkv", 0, [10.0, 70.0, 130.0], "eng", 2, gate=str(gate), queue=str(queue)) and len(calls) == 2
+
+
+def test_the_image_fetches_the_model_with_lid_py_alone(tmp_path):
+    """docker/Dockerfile copies lid.py alone and runs it with --fetch before it copies the package, so the fetch must
+    import no other module of the package. The fake download leaves a mark and stops the run."""
+    pkg = tmp_path / "pkg" / "arr_media_guard"
+    pkg.mkdir(parents=True)
+    shutil.copy(arr_lid.__file__, pkg / "lid.py")
+    stub = tmp_path / "stub" / "faster_whisper"
+    stub.mkdir(parents=True)
+    mark = tmp_path / "fetched"
+    (stub / "__init__.py").write_text(f"def download_model(*a, **k):\n    open({str(mark)!r}, 'w').close()\n    raise SystemExit(7)\n")
+    r = subprocess.run([sys.executable, str(pkg / "lid.py"), "--fetch", "--model-dir", str(tmp_path / "models")], capture_output=True,
+                       text=True, env=dict(os.environ, PYTHONPATH=str(tmp_path / "stub")))
+    assert (r.returncode, mark.exists()) == (7, True), r.stderr
