@@ -19,7 +19,8 @@ has subtitle lines in most speech frames and in few silence frames. A logo or a 
   silence frames. The hits spread over enough tenths of the file. On a full or partial label, the recognizers read
   every counted line. A text that shows on 3 or more occasions, such as a nameplate or a sign, is scene text, see
   scene_text(). Its lines stop counting, and the label is taken again. Under MIN_SPEECH_FRAMES speech frames the label
-  is unsure. Two recognizers read the lines of up to 10 frames for the script and the language.
+  is unsure. Two recognizers read the lines of up to 10 frames for the script and the language. A Korean recognizer
+  reads each of those lines that the Chinese one fails or reads with under 2 letters, see language().
 - ready() checks the models. fetch() downloads them at install, never at run time.
 
 A keyframe needs no other frame to decode, so a sample costs one seek and one decode. Each candidate time seeks to the
@@ -50,16 +51,22 @@ QUICK_WINDOWS = 10                # audio windows of quick(), centred at (k + 0.
 MIN_SPEECH_FRAMES = 10            # speech frames a check needs. With fewer, quick() adds the windows between, then it is
                                   # unsure. full() is unsure at once.
 FLAG = 0.05                       # quick() flags a file whose method B speech share reaches this
-# The models: PaddleOCR's PP-OCRv4 mobile text detector, its Chinese and English recognizer, and the PP-OCRv3 English
-# recognizer, as ONNX files from RapidOCR (Apache-2.0, see NOTICE). The Chinese recognizer joins some words of Latin
-# text, so the English one reads Latin lines again. The language counts words.
+# The models: PaddleOCR's PP-OCRv4 mobile text detector, its Chinese and English recognizer, the PP-OCRv3 English
+# recognizer and the v2.0 mobile Korean recognizer, as ONNX files from RapidOCR (Apache-2.0, see NOTICE). The Chinese
+# recognizer joins some words of Latin text, so the English one reads Latin lines again. The language counts words.
+# The Chinese recognizer has no Hangul, so the Korean one reads the lines that it fails or reads with under 2 letters.
 MODEL_URL = "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/"
 MODELS = {   # name -> (path under MODEL_URL, sha256)
     "det": ("PP-OCRv4/ch_PP-OCRv4_det_infer.onnx", "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
     "ch": ("PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx", "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b"),
     "en": ("PP-OCRv3/en_PP-OCRv3_rec_infer.onnx", "ef7abd8bd3629ae57ea2c28b425c1bd258a871b93fd2fe7c433946ade9b5d9ea"),
+    "kor": ("PP-OCRv1/korean_mobile_v2.0_rec_infer.onnx", "b6558500138b43b46a4941957fb8c918546dae5fb0e71718536f1883acc80faf"),
 }
 MODEL_SUB = "ocr"                 # the models sit in MODEL_DIR/ocr, beside lid.py's Whisper model
+# The line height in pixels that each recognizer reads at, its training height. As language() counts a Korean line,
+# the Korean model gave 46 of 47 real Korean lines at 32 and 34 at 48. Of 940 lines in other scripts, noise and
+# missing glyphs, it gave 1 at 32 and 11 at 48.
+REC_HEIGHT = {"ch": 48, "en": 48, "kor": 32}
 # Method A. Shares are of the frame width or height. Heights are of the detector's text core, which is smaller
 # than the letters.
 LIMITS = {
@@ -103,6 +110,10 @@ LIMITS = {
     "lang_ratio": 1.5,     # and this many times the share of the next language's list
     "not_eng": 0.15,       # an English share under this, with enough letters, is text in another language
     "unread": 0.3,         # with under this share of 3 or more lines read, the text is in a script the recognizers lack
+    "kor_lines": 3,        # Korean lines that name Korean, at least, see language() for a Korean line
+    "kor_share": 0.5,      # and their share of the lines that the Chinese recognizer fails, at least. Korean text
+                           # gave 150 of 171 made-up Korean lines and 46 of 47 real ones. 940 lines in 22 other
+                           # scripts, noise and missing glyphs, 15 of them real, gave 1.
 }
 # Method B: subtitle strokes are short bright runs with a darker pixel close on both sides. On a cartoon outline the
 # polarity is the reverse, and a bright area is a long run.
@@ -271,7 +282,7 @@ def sample(sm, want, kind_of, look, exact=False, stop=None):
 # --- method A: the text detector -------------------------------------------------------------------------------------
 
 class Ocr:
-    """The detector and the two recognizers, on the CPU with THREADS threads."""
+    """The detector and the recognizers, on the CPU with THREADS threads."""
 
     def __init__(self, model_dir, threads=THREADS):
         import numpy as np
@@ -284,7 +295,7 @@ class Ocr:
         path = lambda name: os.path.join(model_dir, MODEL_SUB, os.path.basename(MODELS[name][0]))
         self.det = ort.InferenceSession(path("det"), o, providers=["CPUExecutionProvider"])
         self.rec, self.chars = {}, {}
-        for k in ("ch", "en"):
+        for k in ("ch", "en", "kor"):
             self.rec[k] = ort.InferenceSession(path(k), o, providers=["CPUExecutionProvider"])
             # The English list ends in a newline. Without the strip, the class of the space reads as an empty string.
             self.chars[k] = ["<blank>"] + self.rec[k].get_modelmeta().custom_metadata_map["character"].rstrip("\n").split("\n") + [" "]
@@ -296,17 +307,18 @@ class Ocr:
         return line_boxes(self.det.run(None, {"x": x.transpose(2, 0, 1)[None]})[0][0, 0])
 
     def read(self, rgb, box, model="ch"):
-        """(text, mean character probability) of the line in box, read by the recognizer model. The crop grows the box
-        by PaddleOCR's unclip distance, its area times unclip over its perimeter, so no letter loses an edge."""
+        """(text, mean character probability) of the line in box, read by the recognizer model at its REC_HEIGHT. The
+        crop grows the box by PaddleOCR's unclip distance, its area times unclip over its perimeter, so no letter loses
+        an edge."""
         from . import ff
         av = ff.pyav("burnin.Ocr.read")   # PyAV's swscale resizes the line, so no image library is needed
         np = self.np
         x0, y0, x1, y1 = box[:4]
         pad = max(2, int(round(LIMITS["unclip"] * (x1 - x0) * (y1 - y0) / (2 * (x1 - x0 + y1 - y0)))))
         crop = rgb[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad]
-        h, w = crop.shape[:2]
-        nw = max(16, min(1600, int(round(48 * w / max(1, h)))))
-        fr = av.VideoFrame.from_ndarray(np.ascontiguousarray(crop), format="rgb24").reformat(width=nw, height=48)
+        h, w, rh = *crop.shape[:2], REC_HEIGHT[model]
+        nw = max(16, min(1600, int(round(rh * w / max(1, h)))))
+        fr = av.VideoFrame.from_ndarray(np.ascontiguousarray(crop), format="rgb24").reformat(width=nw, height=rh)
         x = (fr.to_ndarray().astype(np.float32)[:, :, ::-1] / 255.0 - 0.5) / 0.5   # BGR, as PaddleOCR trains
         y = self.rec[model].run(None, {"x": x.transpose(2, 0, 1)[None]})[0][0]
         out, probs, prev = [], [], 0
@@ -477,22 +489,43 @@ def language(ocr, frames):
     "lines_read"} of the subtitle lines of up to rec_frames speech frames spread over the file. A line read at rec_conf
     or more counts. Latin text gets latin_language(). Chinese, Japanese and Korean letters name their language.
     Lines that mostly do not read are in a script the recognizers lack: not English, language unknown. Cyrillic that
-    reads names no language, so it is None."""
+    reads names no language, so it is None.
+
+    The Korean recognizer reads each line whose Chinese read is under rec_conf or holds under 2 letters. The Chinese
+    recognizer reads some Hangul lines at rec_conf as a dot, a digit or one Han letter. A line that the Korean
+    recognizer reads at rec_conf or more is a Korean line when Hangul syllables are at least half of its characters
+    and 2 of them differ. Digits and brackets with a few syllables, the misread of a Hebrew line, then fail. So does
+    one syllable over and over, the misread of a font without the glyphs. The Korean lines count only when there are
+    kor_lines of them and they are kor_share of the lines that the Chinese recognizer fails. A clock or a row of digits
+    that it reads gets the Korean read too, and leaves the share as it is. Then their Hangul letters join the count of
+    the script, and they count as read. So ten Korean lines outvote one Latin sign, and a few Hangul misreads among the
+    failed lines of a Thai or Arabic text name no language."""
     subbed = [f for f in frames if f["kind"] == "speech" and f["sub"]]
     k = LIMITS["rec_frames"]
     pick = [subbed[int(i * len(subbed) / k)] for i in range(k)] if len(subbed) > k else subbed
-    texts, sc, lines, read = [], dict.fromkeys(script_of(""), 0), 0, 0
+    texts, sc, lines, read, kor, tried = [], dict.fromkeys(script_of(""), 0), 0, 0, [], 0
     for f in pick:
         for bxs in f["sub"].values():
             for bx in bxs:
                 txt, conf, ch, ch_conf = read_line(ocr, f, bx)
+                got = script_of(ch)
                 if ch_conf >= LIMITS["rec_conf"]:
-                    for s, c in script_of(ch).items():
+                    for s, c in got.items():
                         sc[s] += c
+                if ch_conf < LIMITS["rec_conf"] or sum(got.values()) < 2:
+                    tried += ch_conf < LIMITS["rec_conf"]
+                    ko, ko_conf = ocr.read(f["rgb"], bx, "kor")
+                    chars = "".join(ko.split())
+                    syl = [c for c in chars if 0xAC00 <= ord(c) <= 0xD7AF]
+                    if ko_conf >= LIMITS["rec_conf"] and len(syl) >= len(chars) / 2 and len(set(syl)) >= 2:
+                        kor.append((len(syl), conf >= LIMITS["rec_conf"]))   # the English recognizer may have read it
                 lines += 1
                 if conf >= LIMITS["rec_conf"]:
                     texts.append(txt)
                     read += 1
+    if len(kor) >= LIMITS["kor_lines"] and len(kor) >= LIMITS["kor_share"] * tried:
+        sc["hangul"] += sum(n for n, _ in kor)
+        read += sum(1 for _, was_read in kor if not was_read)
     script = max(sc, key=sc.get) if sum(sc.values()) else None
     if script == "latin":
         lang = latin_language(texts)

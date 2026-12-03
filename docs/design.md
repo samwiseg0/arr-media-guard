@@ -4256,6 +4256,29 @@ quick check has no recognizer and does not use it. A study on 44 real burn-ins a
 numbers. Real lines reached at most 2 occasions there, a game show's nameplates 6 to 9 and its set sign 3 to 4. The
 rule lost no real burn-in and added no label.
 
+**Language.** `burnin.language()` reads the subtitle lines of up to 10 speech frames spread over the file. The Chinese
+recognizer has no Hangul. It reads most Hangul lines under `rec_conf`, and some at `rec_conf` as a dot, a digit or one
+Han letter. So the Korean recognizer reads each line whose Chinese read is under `rec_conf` or holds under 2 letters.
+It reads at 32 pixels high, the height it was trained at. A line it reads at `rec_conf` or more is a Korean line when
+Hangul syllables are at least half of its characters and 2 of them differ. The share drops digits and brackets with a
+few syllables, which is how it misreads a Hebrew line. The 2 syllables drop one syllable over and over, which is how it
+misreads a font without the glyphs. The Korean lines count only when there are 3 or more of them (`kor_lines`) and they
+are at least half of the lines that the Chinese recognizer fails (`kor_share`). A clock or a channel number that it
+reads gets the Korean read too, and leaves that share as it is. Then their Hangul letters join the letter count that
+picks the script, and they count as read. So 10 Korean lines outvote one Latin sign, and the verdict names Korean. Before, one
+Latin sign of 7 letters made the script Latin, too few letters named no language, and the job only alerted. Text in a
+script that no recognizer has, such as Thai, Arabic or Hebrew, keeps the verdict it had before the Korean recognizer.
+
+A review corpus set the rule. At 32 pixels the Korean recognizer gave 150 of 171 made-up Korean lines as Korean lines.
+It gave 46 of 47 real Korean lines, 44 of 45 subtitle lines of one film and 2 lines of news text in another. 940
+lines in 22 other scripts, noise and missing glyphs reach the Korean recognizer, 15 of them real, and it gave 1. At the
+95% upper bound of that rate, 3 of 10 such lines are Korean lines about 2.5 times in 100,000. At 48 pixels it gave 11
+of the 940 and 34 of the 47 real Korean lines. With Hangul in half of the letters and no count of syllables, it gave
+19 of the 940. The 2-letter reason sends 31 Korean lines to the Korean recognizer, and 27 of them count. It also sends
+140 lines in other scripts and noise, and none count. The rule for text in the language of the
+audio or the item, below, holds for Korean as for every language. An install that lacks the Korean model has no check
+until `burnin.py --fetch` downloads it, see `process.burn_ready()`.
+
 | Verdict | At `check` | At `fix` |
 | --- | --- | --- |
 | none, partial or unsure | log | log |
@@ -4309,8 +4332,9 @@ the reused inode number, gets no edit and no mark, and the job drops with `file_
 Like a deep analysis, it drops itself when the file is gone or replaced, and follows a move, see "How it runs". A queued
 job also drops itself when `BURNED_IN` is `off`, or when the check is not installed.
 
-**Old files.** The check saves no result, so an update never rechecks old files for it. `--burn-in` checks a file by
-hand and changes nothing, see [commands.md](commands.md#check-for-burned-in-subtitles).
+**Old files.** The check saves no result, so an update never rechecks old files for it. That holds for a file whose
+alert said the language of its burned-in text couldn't be read, such as Korean text before the Korean recognizer.
+`--burn-in` checks a file by hand and changes nothing, see [commands.md](commands.md#check-for-burned-in-subtitles).
 
 ## Status file
 

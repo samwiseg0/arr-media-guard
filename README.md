@@ -50,8 +50,8 @@ On a host, it needs these instead of Docker:
   Debian 13's own mkvtoolnix is 92, and `--selftest` warns about any mkvmerge older than 102. AMG is tested with ffmpeg
   7.1 (Debian 13).
 - Optional: the language detection venv, about 450 MB, and its model, 464 MB. It needs Python 3.13 on x86_64 or aarch64,
-  because its pinned wheels are built for CPython 3.13. The burned-in subtitle check uses the same venv, plus three
-  text models of 24.6 MB.
+  because its pinned wheels are built for CPython 3.13. The burned-in subtitle check uses the same venv, plus four
+  text models of 27.9 MB.
 
 ## Install in Docker
 
@@ -164,7 +164,9 @@ sudo touch /opt/arr-media-guard-lid/ready
 `--fetch` downloads the pinned models once and checks the sha256 of each. `lid.py` fetches the speech model, and
 `burnin.py` fetches the text models for the burned-in subtitle check. AMG uses language detection only when `ready`
 exists, so remove `ready` before you change the venv, and create it again after. Without the text models the burned-in
-subtitle check does not run, and `--selftest` tells you so while `BURNED_IN` is on.
+subtitle check does not run, and `--selftest` tells you so while `BURNED_IN` is on. A release can add a text model, such as
+the Korean recognizer. After such an update, run the `burnin.py --fetch` line again. It downloads only the models that
+are missing.
 
 ## Add it to Sonarr and Radarr
 

@@ -494,12 +494,15 @@ def test_a_stop_gives_the_answer_of_the_child_when_a_member_of_its_group_takes_t
 def test_a_new_process_with_the_pid_of_a_refused_one_gets_its_line_and_nice_19(monkeypatch):
     """LEFT keys each child that refused its stop by its pid and its start time. The kernel may give the pid of such a
     child, after it ended, to a new child, which then gets its own line and nice 19. Here a stand-in start time plays
-    the new child, and a stand-in lower() keeps the nice value of the real one at 0."""
+    the new child, and a stand-in lower() keeps the nice value of the real one. The real child inherits the nice value
+    of pytest, 19 under "nice -n 19", so a stand-in nice value of 0 plays a child that runs above nice 19."""
     said, lowered = [], []
     monkeypatch.setattr(ff, "SAY", said.append)
     monkeypatch.setattr(ff, "LEFT", set())
     monkeypatch.setattr(ff, "lower", lowered.append)
     p = subprocess.Popen(["sleep", "5"])
+    priority = os.getpriority
+    monkeypatch.setattr(os, "getpriority", lambda which, who: 0 if (which, who) == (os.PRIO_PROCESS, p.pid) else priority(which, who))
     try:
         start = ff.started(p.pid)
         assert start > ff.started(os.getpid()) > 0 and ff.started(NO_PID) is None

@@ -5,9 +5,9 @@
 # To bump a version, pip download --no-deps --only-binary=:all: the new pins and sha256sum the wheels.
 anyio==4.15.1 \
     --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101
-av==18.1.0 \
-    --hash=sha256:8a032e8d8ebc73dec079364b9b4a6837638a2d106e8472314e685ffbf163e700 \
-    --hash=sha256:6fc837cc51adf80331ac850779cd53b5d4c4460b0ebe9057a02a921c6736f19d
+av==18.1.1 \
+    --hash=sha256:99c8f12ad952f86376b80e3d3dbb792d76036018d3e25233c34d5f225faf55e1 \
+    --hash=sha256:86564224ad0029241181db8721093b8858d914ac0218cbe61c5575a172c4d80b
 certifi==2026.10.23 \
     --hash=sha256:e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1
 click==8.5.0 \

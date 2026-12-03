@@ -241,7 +241,7 @@ Every import gets a quick check. AMG listens to ten short parts of the audio and
 during quiet moments. Subtitles show while people talk, so a file with text mostly during speech gets flagged. The quick
 check never changes anything. When it flags a file, or cannot tell, the file waits in the background queue for the full
 check. The full check finds the speech in the whole audio, runs a text detector on 40 frames during speech and 40 in
-quiet parts, and reads the language of the lines. HDR video always gets the full check, because the quick check misses
+quiet parts, and reads the language of the lines. A Korean recognizer reads the lines that the Chinese one cannot. HDR video always gets the full check, because the quick check misses
 text on it. So does an MKV file without cues, its seek index, because the quick check cannot seek in it fast.
 
 Text that comes back on 3 or more occasions, such as a nameplate or a sign on a show's set, is no subtitle. An occasion
@@ -269,7 +269,7 @@ The deep analysis, rechecks, flag backfills, `--sub-check --apply` and `--sub-ti
 the movie or episode clears the mark. To check a file by hand, run `arr-media-guard --burn-in <file>`. It changes
 nothing, see [commands.md](commands.md#check-for-burned-in-subtitles).
 
-The check uses the language detection install and three text models of 24.6 MB. The Docker image includes them, and a
+The check uses the language detection install and four text models of 27.9 MB. The Docker image includes them, and a
 host install fetches them, see the [README](../README.md#install-on-a-host). The quick check uses about 8 to 15 CPU
 seconds for an SD to 1080p file, and about 50 for a 4K remux. In testing it added 2 to 10 seconds to an import, and up
 to about 80 seconds for a 4K file on a busy host. The full check runs before the deep analysis, so it reads the speech

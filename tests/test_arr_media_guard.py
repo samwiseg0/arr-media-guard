@@ -27187,6 +27187,22 @@ def test_subtitles_in_another_language_burned_in_get_a_second_pass_then_the_re_g
         assert hook.store.get("unit", "radarr|a1b2c3d4")["kind"] == "burned_in"
 
 
+def test_korean_burned_in_over_english_audio_names_korean_and_is_re_grabbed(env, burn, settings):
+    """An English film with Korean text burned in, as the Korean recognizer of burnin.py reads it. Both passes read
+    Korean, so the job re-grabs, and the result and the alert name Korean. Without that recognizer one Latin sign named
+    no language, and the job only alerted."""
+    env["movies"]["history?downloadId=a1b2c3d4&pageSize=1000"] = GRAB
+    english_film(env, ("eng", True, {}))
+    settings(regrab={"burned_in"})
+    burn["full"] = [verdict("full", False, "kor")]
+    hook.background(queue_burn(env), [])
+    (rec,) = burn_lines(env)
+    assert [c[4] for c in burn["calls"]] == [False, True] and (rec["regrab"], rec["burned_in"]["plan"]) == ("regrabbed", "regrab"), rec
+    assert rec["result"].startswith("full burned-in subtitles in Korean, ") and rec["findings"][0]["lang"] == "kor", rec
+    assert posted(env) == [("Burned-in subtitles, re-grabbed", "The video has **Korean subtitles burned in**.\nDeleted the file and marked the "
+                                                                "grab as failed, so Radarr is searching for another copy.")], posted(env)
+
+
 def test_a_burn_in_re_grab_judges_its_own_file_and_leaves_the_other_files_of_the_download_to_their_jobs(env, burn, settings, monkeypatch):
     """A season pack: the other episode of the download gets its own burn-in job, so the re-grab neither reads nor
     deletes it. The second pass ran before the file lock, so the lock waits for no read."""

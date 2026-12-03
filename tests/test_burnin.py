@@ -171,6 +171,7 @@ ENGLISH = ["Where are we going", "I want to know what you think", "There is noth
     ([("Dónde está el coche", 0.9), ("No sé qué hacer ahora", 0.9), ("Tengo que hablar con ella", 0.9), ("Es muy tarde para eso", 0.9),
       ("Vamos a casa por favor", 0.9)], (False, None, "latin", 5, 5)),
     ([("我们走吧", 0.9), ("你在哪里", 0.9)], (False, "chi", "cjk", 2, 2)),
+    ([("我", 0.9)] * 3, (False, "chi", "cjk", 3, 3)),   # a line of one letter gets the Korean read and keeps its letter
     ([("か", 0.2), ("ab", 0.2), ("c", 0.1)], (False, None, "other", 3, 0)),
     ([("Где ты", 0.9), ("Я здесь", 0.9)], (None, None, "other", 2, 2)),
     ([(t, 0.9) for t in ("Kowalski and McNamara", "Brzezinski Vladivostok", "Przemyslaw Krzysztof Wojciechowski", "Why did Szczepanski",
@@ -187,19 +188,106 @@ def test_language_of_the_lines(read, want):
     Lines that mostly do not read are in a script the recognizers lack. Cyrillic, few letters and a small English share
     name no language."""
     latin = lambda t: burnin.script_of(t)["latin"] > sum(burnin.script_of(t).values()) / 2
-    ocr = FakeOcr([x for t, c in read for x in [(t, c)] * (2 if latin(t) else 1)])   # the English recognizer reads a Latin line again
+    # The Korean recognizer reads a line that the Chinese one fails or reads with under 2 letters, here as nothing.
+    korean = lambda t, c: c < burnin.LIMITS["rec_conf"] or sum(burnin.script_of(t).values()) < 2
+    # The English recognizer reads a Latin line again.
+    ocr = FakeOcr([x for t, c in read for x in [(t, c)] * (2 if latin(t) else 1) + [("", 0.0)] * korean(t, c)])
     fs = [{"kind": "speech", "sub": {"bottom": [i]}, "rgb": None} for i in range(len(read))]
     got = burnin.language(ocr, fs)
     assert (got["english"], got["text_lang"], got["script"], got["lines"], got["lines_read"]) == want
-    assert ocr.models.count("en") == sum(1 for t, _ in read if latin(t))
+    assert ocr.models.count("en") == sum(1 for t, _ in read if latin(t)) and ocr.models.count("kor") == sum(1 for t, c in read if korean(t, c))
 
 
 def test_the_recognizers_read_at_most_ten_frames_spread_over_the_file():
     fs = [{"kind": "speech", "sub": {"bottom": [i]} if i % 2 else {}, "rgb": None} for i in range(60)] + [{"kind": "silence", "sub": {"bottom": [0]}}]
     seen = []
-    ocr = type("O", (), {"read": lambda self, rgb, bx, model="ch": seen.append(bx) or ("", 0.0)})()
+    ocr = type("O", (), {"read": lambda self, rgb, bx, model="ch": seen.append((bx, model)) or ("", 0.0)})()
     burnin.language(ocr, fs)
-    assert seen == [1, 7, 13, 19, 25, 31, 37, 43, 49, 55]
+    assert seen == [(bx, m) for bx in [1, 7, 13, 19, 25, 31, 37, 43, 49, 55] for m in ("ch", "kor")]   # each line the Chinese one fails
+
+
+class ModelOcr:
+    """A stub recognizer: line bx reads as lines[bx][model], (text, conf), and as ("", 0.0) in a model it does not
+    name. reads lists each (bx, model)."""
+    def __init__(self, lines):
+        self.lines, self.reads = lines, []
+
+    def read(self, rgb, bx, model="ch"):
+        self.reads.append((bx, model))
+        return self.lines[bx].get(model, ("", 0.0))
+
+
+def korean(lines):
+    """language() of lines [{model: (text, conf)}] in one frame: (english, text_lang, script, lines, lines_read)."""
+    got = burnin.language(ModelOcr(lines), [{"kind": "speech", "sub": {"bottom": list(range(len(lines)))}, "rgb": None}])
+    return got["english"], got["text_lang"], got["script"], got["lines"], got["lines_read"]
+
+
+KO = ["어디 가는 거야", "나도 잘 모르겠어", "지금 당장 여기서 나가", "그건 내 잘못이 아니야", "우리 다시 만날 수 있을까", "문 좀 닫아 줄래",
+      "배고프지 않아", "그럼 이제 먹자", "아무도 내 말을 안 들어", "늦어서 미안해"]
+KOR = [{"ch": ("", 0.0), "kor": (t, 0.9)} for t in KO]   # the Chinese recognizer reads nothing of a Hangul line
+SIGN = {"ch": ("GOLIATHS", 0.87), "en": ("GOLIATHS", 0.8)}   # one clean Latin sign in the picture
+FAILED = {"ch": ("", 0.0), "kor": ("aisasxwss", 0.76)}   # Thai or Arabic text: the Korean recognizer reads Latin letters
+MISREAD = {"ch": ("", 0.0), "kor": ("그르그 구", 0.9)}   # a Hangul misread of a line in another script
+
+
+@pytest.mark.parametrize("lines, want", [
+    (KOR[:9] + [SIGN], (False, "kor", "cjk", 10, 10)),   # 9 Korean lines outvote the 8 letters of the sign
+    (KOR[:4], (False, "kor", "cjk", 4, 4)),
+    ([FAILED] * 10, (False, None, "other", 10, 0)),   # as before: a script the recognizers lack
+    ([FAILED] * 10 + [SIGN], (None, None, "latin", 11, 1)),   # as before: too few Latin letters to tell
+    ([MISREAD] * 2 + [FAILED] * 2, (False, None, "other", 4, 0)),   # half are Hangul, but under kor_lines
+    ([MISREAD] * 4 + [FAILED] * 6, (False, None, "other", 10, 0)),   # 4 Hangul lines, under kor_share of 10
+    ([MISREAD] * 3 + [FAILED] * 3, (False, "kor", "cjk", 6, 3)),   # 3 of 6 meet both bars
+    ([{"ch": ("", 0.0), "kor": (KO[0], 0.59)}] * 3, (False, None, "other", 3, 0)),   # under rec_conf
+    ([{"ch": ("", 0.0), "kor": (KO[0], 0.6)}] * 3, (False, "kor", "cjk", 3, 3)),   # at rec_conf
+    ([{"ch": ("", 0.0), "kor": ("가나다 abcd", 0.9)}] * 3, (False, None, "other", 3, 0)),   # Hangul in under half of the characters
+    ([{"ch": ("", 0.0), "kor": ("가나 ab", 0.9)}] * 3, (False, "kor", "cjk", 3, 3)),   # in half
+    ([{"ch": ("", 0.0), "kor": ("가 나 a b", 0.9)}] * 3, (False, "kor", "cjk", 3, 3)),   # in half, as spaces do not count
+    ([{"ch": ("", 0.0), "kor": ("5그*] 81고 715 그97 s", 0.673)}] * 3, (False, None, "other", 3, 0)),   # digits and brackets: a Hebrew misread
+    ([{"ch": ("", 0.0), "kor": ("다다다다다", 0.82)}] * 3, (False, None, "other", 3, 0)),   # one syllable: a font without the glyphs
+    ([{"ch": ("□□□□□", 0.9), "kor": ("다다다다다", 0.82)}] * 3, (None, None, None, 3, 3)),   # the Chinese read of the same boxes
+    ([{"ch": ("", 0.0), "kor": ("다다", 0.9)}] * 3, (False, None, "other", 3, 0)),
+    ([{"ch": ("", 0.0), "kor": ("다라", 0.9)}] * 3, (False, "kor", "cjk", 3, 3)),   # 2 syllables that differ
+])
+def test_the_korean_recognizer_names_korean_only_from_enough_korean_lines(lines, want):
+    """The Korean recognizer reads each line that the Chinese one fails. Its Korean lines name Korean only when there
+    are kor_lines of them and they are kor_share of the lines it read. Else the verdict stays as it was without it."""
+    assert korean(lines) == want
+
+
+def test_the_korean_recognizer_reads_the_lines_the_chinese_one_fails_or_reads_without_letters():
+    """A line that the Chinese recognizer reads with 2 letters or more keeps its read. An English line that only the
+    English recognizer reads gets the Korean read too, which gives Latin letters, so it stays an English line. A line
+    that the Chinese recognizer reads as a mark or one letter gets the Korean read."""
+    lines = [SIGN, {"ch": ("Where dld you", 0.5), "en": ("Where did you put the keys", 0.9), "kor": ("Where did you put the keys", 0.8)},
+             {"ch": ("!", 0.9)}, {"ch": ("卫?", 0.8)}, {"ch": ("No", 0.9), "en": ("No", 0.9)}]
+    ocr = ModelOcr(lines)
+    got = burnin.language(ocr, [{"kind": "speech", "sub": {"bottom": list(range(5))}, "rgb": None}])
+    assert ocr.reads == [(0, "ch"), (0, "en"), (1, "ch"), (1, "en"), (1, "kor"), (2, "ch"), (2, "kor"), (3, "ch"), (3, "kor"), (4, "ch"), (4, "en")]
+    assert (got["script"], got["lines"], got["lines_read"]) == ("latin", 5, 5), got
+
+
+def test_korean_lines_that_the_chinese_recognizer_reads_as_marks_name_korean():
+    """The Chinese recognizer read two Korean lines as a dot and one as a Han letter and a mark, at rec_conf. The Korean
+    lines outvote the Han letter, which named Chinese before."""
+    lines = [{"ch": (".", 0.9), "kor": (KO[0], 0.9)}, {"ch": (".", 0.9), "kor": (KO[1], 0.9)}, {"ch": ("卫?", 0.8), "kor": (KO[2], 0.9)}]
+    assert korean(lines) == (False, "kor", "cjk", 3, 3)
+
+
+def test_a_clock_beside_korean_lines_leaves_the_share_as_it_is():
+    """A Korean burn-in with a clock in the band, two clock lines for each Korean line. The Chinese recognizer reads
+    the clock, and the Korean one reads it too, as a line with under 2 letters. The share counts only the lines that
+    the Chinese recognizer fails, so the Korean lines name Korean."""
+    clock = {"ch": ("12:30", 0.9), "kor": ("12:30", 0.9)}
+    assert korean(KOR[:10] + [clock] * 20) == (False, "kor", "cjk", 30, 30)
+    assert korean(KOR[:3] + [{"ch": ("0", 0.6)}] * 4) == (False, "kor", "cjk", 7, 7)   # a digit read at rec_conf
+
+
+def test_a_korean_line_that_counts_as_read_counts_once():
+    """The English recognizer read one Korean line at rec_conf. The Korean lines count as read, and that one once."""
+    lines = KOR[:3] + [{"ch": ("OI", 0.3), "en": ("SS AIZ", 0.62), "kor": (KO[4], 0.9)}]
+    assert korean(lines) == (False, "kor", "cjk", 4, 4)
 
 
 class TextOcr:
@@ -330,17 +418,20 @@ def test_fetch_checks_each_sha256_and_ready_reports_a_missing_or_wrong_model(tmp
     d = str(tmp_path / "models")
     ok, why = burnin.ready(d)
     assert not ok and "det model does not read" in why
-    assert burnin.fetch(d) == "downloaded" and len(served) == 3 and burnin.ready(d) == (True, "")
-    assert burnin.fetch(d) == "present" and len(served) == 3   # no download, no network
+    assert burnin.fetch(d) == "downloaded" and len(served) == 4 and burnin.ready(d) == (True, "")
+    assert burnin.fetch(d) == "present" and len(served) == 4   # no download, no network
     (tmp_path / "models" / "ocr" / "en.onnx").write_bytes(b"cut")
     ok, why = burnin.ready(d)
     assert not ok and "en.onnx has sha256" in why
     assert burnin.fetch(d) == "downloaded" and served[-1] == burnin.MODEL_URL + "v/en.onnx" and burnin.ready(d)[0]
+    os.remove(tmp_path / "models" / "ocr" / "kor.onnx")   # an install upgraded from a release before the Korean model
+    assert burnin.ready(d) == (False, "the kor model does not read: No such file or directory")
+    assert burnin.fetch(d) == "downloaded" and served[-1] == burnin.MODEL_URL + "v/kor.onnx" and burnin.ready(d)[0]
     blobs["ch"] = b"changed upstream"
     os.remove(tmp_path / "models" / "ocr" / "ch.onnx")
     with pytest.raises(RuntimeError, match="the pin is"):
         burnin.fetch(d)
-    assert sorted(os.listdir(tmp_path / "models" / "ocr")) == ["det.onnx", "en.onnx"]   # no half or wrong file left
+    assert sorted(os.listdir(tmp_path / "models" / "ocr")) == ["det.onnx", "en.onnx", "kor.onnx"]   # no half or wrong file left
 
 
 def test_cli_prints_one_json_line(tmp_path, capsys, monkeypatch, priority):
@@ -367,6 +458,29 @@ def test_the_cli_runs_by_path(tmp_path):
     """The hook runs burnin.py by its path, as it runs lid.py. --help needs the stdlib only."""
     r = subprocess.run([sys.executable, os.path.join(FILES, "arr_media_guard", "burnin.py"), "--help"], capture_output=True, text=True)
     assert r.returncode == 0 and "--fetch" in r.stdout, r.stderr
+
+
+def test_the_image_fetches_the_models_with_burnin_py_alone(tmp_path):
+    """docker/Dockerfile runs burnin.py --fetch before it copies the package, with only the files its COPY lines put
+    there, so the fetch must import no other module of the package. A fake urlopen records each URL and serves bytes
+    with the wrong sha256, so the run stops at the first model."""
+    with open(os.path.join(FILES, "docker", "Dockerfile")) as f:
+        lines = f.read().splitlines()
+    run = next(i for i, line in enumerate(lines) if line.startswith("RUN ") and "burnin.py --fetch" in line)
+    names = {os.path.basename(w) for line in lines[:run] if line.startswith("COPY ") for w in line.split()[1:-1] if w.startswith("arr_media_guard/")}
+    assert names == {"__init__.py", "burnin.py", "ff.py", "lid.py"}, names
+    pkg, stub, asked = tmp_path / "pkg" / "arr_media_guard", tmp_path / "stub", tmp_path / "asked"
+    pkg.mkdir(parents=True)
+    stub.mkdir()
+    for name in names:
+        shutil.copy(os.path.join(FILES, "arr_media_guard", name), pkg / name)
+    (stub / "sitecustomize.py").write_text("import io, urllib.request\n"
+                                           f"def urlopen(url, timeout=None):\n    open({str(asked)!r}, 'a').write(url + '\\n')\n"
+                                           "    return io.BytesIO(b'not a model')\nurllib.request.urlopen = urlopen\n")
+    r = subprocess.run([sys.executable, "-B", str(pkg / "burnin.py"), "--fetch", "--model-dir", str(tmp_path / "models")], capture_output=True,
+                       text=True, env=dict(os.environ, PYTHONPATH=str(stub)))
+    assert r.returncode == 1 and "the pin is" in r.stderr, r.stderr
+    assert asked.read_text() == burnin.MODEL_URL + burnin.MODELS["det"][0] + "\n"
 
 
 def test_full_yields_when_the_speech_read_yields(monkeypatch):
@@ -632,8 +746,31 @@ def test_the_detector_runs_one_thread_with_no_busy_wait(monkeypatch):
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
     monkeypatch.setitem(sys.modules, "numpy", sys.modules.get("numpy") or type(sys)("numpy"))
     burnin.Ocr("/m")
-    assert [m[1:] for m in made] == [(1, 1, {"session.intra_op.allow_spinning": "0"}, ["CPUExecutionProvider"])] * 3
-    assert [m[0] for m in made] == [os.path.basename(burnin.MODELS[k][0]) for k in ("det", "ch", "en")]
+    assert [m[1:] for m in made] == [(1, 1, {"session.intra_op.allow_spinning": "0"}, ["CPUExecutionProvider"])] * 4
+    assert [m[0] for m in made] == [os.path.basename(burnin.MODELS[k][0]) for k in ("det", "ch", "en", "kor")]
+
+
+HEIGHTS = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from arr_media_guard import burnin
+ocr, seen = object.__new__(burnin.Ocr), {}
+ocr.np, ocr.chars = np, dict.fromkeys(burnin.REC_HEIGHT, ["<blank>", "a", " "])
+ocr.rec = {m: type("S", (), {"run": lambda self, out, feed, m=m: seen.update({m: feed["x"].shape[2]}) or [np.zeros((1, 4, 3), np.float32)]})()
+           for m in burnin.REC_HEIGHT}
+for m in burnin.REC_HEIGHT:
+    ocr.read(np.zeros((360, 640, 3), np.uint8), (100, 300, 400, 330), m)
+print(json.dumps(seen))
+"""   # the line height that each recognizer gets, with stub sessions, in a Python that holds PyAV
+
+
+def test_each_recognizer_reads_at_its_training_height():
+    """The Korean recognizer gets 32 pixel lines, the height of its training. At 48 it counts more lines in other
+    scripts as Korean and fewer Korean lines."""
+    r = subprocess.run([pyav_python(), "-c", HEIGHTS, FILES], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert json.loads(r.stdout) == {"ch": 48, "en": 48, "kor": 32}
 
 
 # --- media ------------------------------------------------------------------------------------------------------------
@@ -821,6 +958,87 @@ def test_a_missing_model_fails_the_check(clips, fake, tmp_path):
     assert burnin.ready(str(tmp_path))[0] is False
     with pytest.raises(Exception):
         burnin.full(clips["full"], 0, 120.0, model_dir=str(tmp_path))
+
+
+KOREAN = ["어디 가는 거야 정말", "나도 잘 모르겠어", "지금 당장 여기서 나가", "그건 내 잘못이 아니야", "우리 다시 만날 수 있을까",
+          "문 좀 닫아 줄래", "배고프지 않아", "그럼 이제 먹자", "아무도 내 말을 안 들어", "역에서 무슨 일이 있었는지 말해 봐",
+          "늦어서 미안해", "괜찮아 걱정하지 마", "내일 아침에 다시 올게", "그 사람 이름이 뭐였지", "이제 그만 집에 가자"]
+THAI = ["คุณจะไปไหน", "ฉันไม่รู้จริงๆ", "ออกไปจากที่นี่เดี๋ยวนี้", "มันไม่ใช่ความผิดของฉัน", "เราจะได้เจอกันอีกไหม", "ปิดประตูหน่อย",
+        "หิวไหม", "งั้นกินกันเถอะ", "ไม่มีใครฟังฉันเลย", "บอกฉันว่าเกิดอะไรขึ้นที่สถานี", "พรุ่งนี้เช้าฉันจะกลับมา", "กลับบ้านกันเถอะ"]
+ARABIC = ["إلى أين أنت ذاهب", "لا أعرف حقا", "اخرج من هنا الآن", "هذا ليس خطئي", "هل سنلتقي مرة أخرى", "أغلق الباب من فضلك",
+          "هل أنت جائع", "إذن لنأكل الآن", "لا أحد يستمع إلي", "أخبرني ماذا حدث في المحطة", "سأعود صباح الغد", "لنذهب إلى البيت"]
+HEBREW = ["לאן אתה הולך", "אני באמת לא יודע", "צא מכאן עכשיו", "זו לא אשמתי", "האם ניפגש שוב", "סגור את הדלת בבקשה",
+          "אתה רעב", "אז בוא נאכל", "אף אחד לא מקשיב לי", "ספר לי מה קרה בתחנה", "אחזור מחר בבוקר", "בוא נלך הביתה"]
+NOISE = ["||||| |||| ||||| |||", "~~~~ ~~~~ ~~~~ ~~~~", "o0o0o0o0o0o0o0", "/// \\\\\\ /// \\\\\\", ".:.:.:.:.:.:.:.:.", "= = = = = = = = ="]
+
+
+def lines_clip(folder, name, texts, style="", post="", signs=()):
+    """A clip whose speech in cycle k shows texts[k % len(texts)], burned in by libass with force_style style. signs
+    are (cycle, text) of a line in the top band beside it. post is a filter after the subtitles."""
+    stamp = lambda s: f"00:{int(s) // 60:02d}:{int(s) % 60:02d},000"
+    path = os.path.join(folder, f"{name}.srt")
+    cues = [(k, texts[k % len(texts)]) for k in range(15)] + [(k, "{\\an8}" + t) for k, t in signs]
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(f"{n}\n{stamp(k * CYCLE + ON)} --> {stamp(k * CYCLE + OFF)}\n{t}\n\n" for n, (k, t) in enumerate(cues, 1))
+    return make(folder, name, vf=f"subtitles={path}" + (f":force_style='{style}'" if style else "") + post)
+
+
+PIXELS = ",scale=213:120,scale=640:360:flags=neighbor"   # an English line at this size defeats the Chinese recognizer
+UNREAD = (False, None, "other")   # lines in a script the recognizers lack
+# full() of a clip in the venv of a language detection install, with the made-up speech of every CYCLE and N at 12, as
+# the fake fixture sets them. It runs once more with the Korean reads taken away, as the check read before them.
+BOTH = f"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from arr_media_guard import burnin, lid
+burnin.N = 12
+lid.speech = lambda *a, **k: {{"spans": [[k * {CYCLE} + {ON}, k * {CYCLE} + {OFF}] for k in range(15)], "cached": True}}
+got = burnin.full(sys.argv[2], 0, 120.0, model_dir=sys.argv[3])
+read = burnin.Ocr.read
+burnin.Ocr.read = lambda self, rgb, box, model="ch": ("", 0.0) if model == "kor" else read(self, rgb, box, model)
+print(json.dumps([got, burnin.full(sys.argv[2], 0, 120.0, model_dir=sys.argv[3])]))
+"""
+
+
+def lid_install():
+    """(Python, model folder) of the language detection install that ARR_LID_DIR names. The text models are in its
+    models folder, as in an install, or in ARR_LID_MODEL_DIR. The test skips without them."""
+    lid_dir = os.environ.get("ARR_LID_DIR", "/opt/arr-media-guard-lid")
+    py, models = os.path.join(lid_dir, "venv", "bin", "python"), os.environ.get("ARR_LID_MODEL_DIR", os.path.join(lid_dir, "models"))
+    if shutil.which("ffmpeg") is None or not os.path.exists(py) or not burnin.ready(models)[0]:
+        pytest.skip("needs ffmpeg, and a language detection install with the text models, see ARR_LID_DIR")
+    return py, models
+
+
+@pytest.mark.parametrize("name, texts, style, post, signs, want, before", [
+    ("korean-sign", KOREAN, "", "", [(4, "GOLIATHS ARENA"), (11, "GOLIATHS ARENA")], (False, "kor", "cjk"), (None, None, "latin")),
+    ("korean", KOREAN, "", "", (), (False, "kor", "cjk"), UNREAD),
+    ("thai", THAI, "", "", (), None, None),
+    ("arabic", ARABIC, "", "", (), None, None),
+    ("hebrew", HEBREW, "", "", (), None, None),
+    ("english-italic", ["Where did you put the keys", "I told you we would be late again", "Close the door before the cat gets out"],
+     "Fontname=FreeSerif,Italic=1,Outline=2", PIXELS, (), None, None),
+    ("english-outline", ["Where did you put the keys", "I told you we would be late again", "Close the door before the cat gets out"],
+     "Outline=5", ",scale=160:90,scale=640:360:flags=neighbor", (), None, None),
+    ("noise", NOISE, "", "", (), None, None),
+])
+def test_korean_lines_name_korean_and_other_lines_keep_their_verdict(tmp_path, name, texts, style, post, signs, want, before):
+    """Made-up burn-ins, read with the Korean recognizer and with its reads taken away, as before it. Korean lines name
+    Korean, also with a clean Latin sign that the Chinese recognizer reads, which named no language before. Thai,
+    Arabic, Hebrew, English that the Chinese recognizer fails and noise boxes keep the verdict they had before. libass
+    draws each script with a font that fontconfig finds for it."""
+    py, models = lid_install()
+    path = lines_clip(str(tmp_path), name, texts, style, post, signs)
+    r = subprocess.run([py, "-c", BOTH, FILES, path, models], capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    got, old = json.loads(r.stdout.splitlines()[-1])
+    assert got["label"] == old["label"] and got["lines"] == old["lines"] >= 4, (got, old)
+    if want:
+        assert ((got["english"], got["text_lang"], got["script"]), (old["english"], old["text_lang"], old["script"])) == (want, before), (got, old)
+        assert got["label"] == "full" and got["lines_read"] == got["lines"], got
+    else:
+        assert {k: got[k] for k in ("english", "text_lang", "script", "lines_read")} == {k: old[k] for k in ("english", "text_lang", "script", "lines_read")}, (got, old)
+        assert got["text_lang"] != "kor", got
 
 
 @pytest.mark.parametrize("ext", ["ts", "mp4", "mkv"])
