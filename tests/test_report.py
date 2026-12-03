@@ -620,6 +620,13 @@ SUB_LINES = [
     ({"code": "converted_sidecar", "name": "F.es.srt", "why": "the words differ", "kept": None, "left": None, "to": "F.es.mismatch.srt.txt", "renamed": True},
      "The subtitles in F.es.srt don't match what's said in the audio, so the conversion to MKV left them out. Renamed the file to "
      "F.es.mismatch.srt.txt.", None),
+    # A forced sidecar that holds the whole dialogue loses the forced tag of its name, see subtitles.side_unforce()
+    ({"code": "unforced", "name": "F.en.forced.srt", "renamed": True, "to": "F.en.srt"},
+     "The subtitles in F.en.forced.srt hold the whole dialogue under a forced name, so players show them by themselves. Renamed the file to "
+     "F.en.srt.", None),
+    ({"code": "unforced", "name": "F.en.forced.srt", "renamed": False, "to": "F.en.forced.srt.txt", "taken": "F.en.srt"},
+     "The subtitles in F.en.forced.srt hold the whole dialogue under a forced name, so players show them by themselves. --apply would rename "
+     "the file to F.en.forced.srt.txt, because F.en.srt is taken.", None),
 ]
 
 def test_every_template_has_a_golden():
@@ -865,8 +872,8 @@ def test_the_embed_target_is_one_embed_per_finding():
 # The goldens whose alert goes to the decision log only, by their place in FINDINGS, ACTIONS and SUB_LINES: a problem the
 # program fixed. That is an old file of a manual import put back that the app picked up, a removed subtitle, a moved
 # sidecar, a track a conversion left out. Every other golden posts, a re-grab, a doubt and a failed restore too.
-LOG_ONLY = {"findings": {27}, "actions": {9, 21}, "sub_lines": {0, 7, 10, 23, 24, 26, 62, 65, 66, 68}}
-SUB_MATCH = ("removed", "stays", "sidecar", "converted_sidecar", "converted_track", "garbled", "repaired", "garbled_sidecar")   # the sentences of a submatch finding
+LOG_ONLY = {"findings": {27}, "actions": {9, 21}, "sub_lines": {0, 7, 10, 23, 24, 26, 62, 65, 66, 68, 69}}
+SUB_MATCH = ("removed", "stays", "sidecar", "converted_sidecar", "converted_track", "garbled", "repaired", "garbled_sidecar", "unforced")   # the sentences of a submatch finding
 
 
 def every_alert():

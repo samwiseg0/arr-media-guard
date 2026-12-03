@@ -356,6 +356,13 @@ def test_cli_prints_one_json_line(tmp_path, capsys, monkeypatch, priority):
             burnin.main(argv)
 
 
+def test_the_lines_of_a_refused_stop_ride_in_the_answer(capsys, monkeypatch, priority):
+    """A run by path has no log, so main() puts the lines of ff.refused() in its JSON answer, see lid.SAID."""
+    monkeypatch.setattr(lid, "SAID", ["a line"])
+    monkeypatch.setattr(burnin, "full", lambda *a: {"took": 0.0})
+    assert burnin.main(["f.mkv", "1", "60", "--full"]) == 0 and json.loads(capsys.readouterr().out)["refused"] == ["a line"]
+
+
 def test_the_cli_runs_by_path(tmp_path):
     """The hook runs burnin.py by its path, as it runs lid.py. --help needs the stdlib only."""
     r = subprocess.run([sys.executable, os.path.join(FILES, "arr_media_guard", "burnin.py"), "--help"], capture_output=True, text=True)

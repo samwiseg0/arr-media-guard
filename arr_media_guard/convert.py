@@ -469,8 +469,16 @@ def convert_cmd(src, tmp, j, subs, streams=None, captions=(), drop=(), sync=(), 
 def convert_subs(path, j, streams, subs, dur, apply, folder, info, known=(), broken=(), ready=None):
     """The subtitle match check of a conversion (docs/design.md, "Subtitle match"). It checks each sidecar in subs and
     each built-in text track, in a SUB_ROLES role and in the language of a main audio track, against the audio. A
-    forced sidecar is never checked. Returns (the sidecars to mux, [(mkvmerge track id, ffprobe stream index)] of the
-    tracks to leave out). info gets the results in subcheck and what changed.
+    forced sidecar under forced_flag_events cues a minute is never checked, see subtitles.side_checked(). Returns (the
+    sidecars to mux, [(mkvmerge track id, ffprobe stream index)] of the tracks to leave out). info gets the results in
+    subcheck and what changed.
+
+    A denser forced sidecar gets the verdict of subtitles.forced_sides(), as one beside a Matroska file does
+    (docs/design.md, "Forced sidecars"). Of the built-in tracks, only those read here count as a full subtitle. The
+    plain sidecars in subs count too. One whose words match and that holds FORCED_SHARE of such a subtitle is muxed
+    with no forced flag, and info["sidecars_unforced"] names it. One under that share is muxed as before, with its flag and times. So is one beside a text track of its language
+    that is not read, as one that does not pair, one that is broken, or one whose read fails. So is one whose words do
+    not match, see subtitles.sub_held().
 
     A sidecar that does not match is not muxed. On apply it gets a name no player reads beside the file,
     <base>.<lang>.mismatch.srt.txt, see subtitles.side_plan(), and entry "to" names it. With every name taken it moves
@@ -489,11 +497,13 @@ def convert_subs(path, j, streams, subs, dur, apply, folder, info, known=(), bro
     audio = subtitles.sub_audio(ts)
     items, (text, paired) = {}, sub_streams(j, streams)
     ids = [t.get("id") for t in j.get("tracks") or [] if t.get("type") == "subtitles"]
+    c = j.get("container") or {}   # mkvmerge gives no duration for an MP4, and the hearing needs one, so ffprobe's goes in
+    timed = j if decide.duration(j) else dict(j, container=dict(c, properties=dict(c.get("properties") or {}, duration=round(dur * 1e9))))
     for s in subs:
         lang = subtitles.side_code(s)
         k = decide.lang_key(lang)
-        if k in audio and proof.SIDECAR_FLAGS["forced"] not in s["flags"] and subtitles.spaced(lang):
-            items[s["name"]] = (lang, audio[k], [(a / 1000, b / 1000, t) for a, b, t in s["cues"]])
+        if k in audio and subtitles.side_checked(s, decide.duration(timed)) and subtitles.spaced(lang):
+            items[s["name"]] = (lang, audio[k], subtitles.item_cues(s, decide.duration(timed)))
     for n, t in enumerate(t for t in ts if t["kind"] == "s"):
         x = text[n] if paired else None
         k = decide.lang_key(t["lang"])
@@ -504,9 +514,13 @@ def convert_subs(path, j, streams, subs, dur, apply, folder, info, known=(), bro
             items[t["pos"]] = (t["lang"], audio[k], [(a / 1000, b / 1000, c) for a, b, c in (proof.srt_cues(r.stdout) if r.returncode == 0 else [])])
     if not items:
         return subs, []
-    c = j.get("container") or {}   # mkvmerge gives no duration for an MP4, and the hearing needs one, so ffprobe's goes in
-    timed = j if decide.duration(j) else dict(j, container=dict(c, properties=dict(c.get("properties") or {}, duration=round(dur * 1e9))))
     got = info["subcheck"] = subtitles.sub_judged(path, timed, items, ts, known)
+    # The 0.9 rule takes the tracks read above, so it never reads the source as Matroska. A track the pairing or a broken
+    # read kept out holds no lines, as one that ffmpeg did not read, so it holds a forced sidecar of its language.
+    unread = {t["pos"]: (t["lang"], None, []) for n, t in enumerate(t for t in ts if t["kind"] == "s")
+              if t["pos"] not in items and t["role"] in config.SUB_ROLES and (not paired or text[n]["index"] in broken)}
+    full = subtitles.forced_sides(path, timed, {"tracks": [t for t in ts if t["kind"] != "s" or t["pos"] in items or t["pos"] in unread]}, got,
+                                  {**unread, **items}, {s["name"]: s for s in subs})
     if ready:
         ready(got)
     keep, planned = [], []   # planned: the new names of the sidecars before, see subtitles.side_plan()
@@ -549,6 +563,9 @@ def convert_subs(path, j, streams, subs, dur, apply, folder, info, known=(), bro
                 info.setdefault("sidecars_not_retimed", []).append(config.mask(f"{s['name']}: {ex}")[:200])
         elif fix:
             info.setdefault("sidecars_would_retime", []).append(s["name"])
+        if s["name"] in full:   # it holds the full dialogue, so no player shows it by itself
+            s = dict(s, flags=[f for f in s["flags"] if f != proof.SIDECAR_FLAGS["forced"]])
+            info.setdefault("sidecars_unforced", []).append(s["name"])
         keep.append(s)
     wrong = [(n, t["pos"]) for n, t in enumerate(t for t in ts if t["kind"] == "s") if (got.get(t["pos"]) or {}).get("verdict") == "mismatch"]
     # A track leaves the file only when its text lets it, see subtitles.tag_read(). Else it stays, and the
@@ -1116,14 +1133,7 @@ def job_alive_pid(pid, start=None):
         pass
     except (OSError, ValueError, TypeError):
         return False
-    return start is None or proc_start(pid) == start
-
-
-def proc_start(pid):
-    """The start time of process pid in clock ticks since boot (/proc/<pid>/stat field 22), or None."""
-    with contextlib.suppress(OSError, ValueError, IndexError):
-        return int(open(f"/proc/{int(pid)}/stat").read().rsplit(")", 1)[1].split()[19])
-    return None
+    return start is None or ff.started(int(pid)) == start
 
 
 def held_name(path):
@@ -1344,7 +1354,7 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
         if dims := {} if unreadable else display_dims(path, j, streams):   # the decision log names each display size
             info["display_dims"] = [f"{i}:{d}" for i, d in dims.items()]
         r = ff.run("convert.convert", convert_cmd(path, tmp, j, subs, streams if unreadable else None, list(cc.values()), gone, sync, split, times, dims),
-                           capture_output=True, text=True, errors="replace")
+                   capture_output=True, text=True, errors="replace", write=True)
         info["warnings"] = config.mask((r.stdout + r.stderr).strip())[-500:] or None
         # mkvmerge exits 1 on warnings alone. A warning can be harmless, such as zero bytes it skips at an audio end, so
         # the proof decides. An error of mkvmerge, and any message of ffmpeg, keep the original.
@@ -1414,7 +1424,7 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
                     fcntl.flock(lock, fcntl.LOCK_UN)
             else:
                 entry = dict(app=app, owner=ids["app_id"], items=sorted(items), path=path, new=new, held=held, old_id=old.get("id"), pid=os.getpid(),
-                             start=proc_start(os.getpid()), pid_ns=pid_ns(),
+                             start=ff.started(os.getpid()), pid_ns=pid_ns(),
                              time=datetime.datetime.now().astimezone().isoformat(timespec="seconds"), state="swapping",
                              extras=[[os.path.join(os.path.dirname(x), config.CFG.hide_dir, os.path.basename(x)), x] for x in extras])
                 pending_edit(key, entry)   # before the first move, so a kill from here leaves a record, see pending_recover()

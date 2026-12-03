@@ -576,7 +576,8 @@ CONTENT_SIGNALS = ("language", "runtime")   # the findings that share their kind
 
 
 # The post name of the fix that each sentence code of logged() says, see config.POSTS
-FIX_NAMES = {"removed": "subremoved", "converted_track": "subleftout", "repaired": "subrepaired", "sidecar": "submoved", "converted_sidecar": "submoved"}
+FIX_NAMES = {"removed": "subremoved", "converted_track": "subleftout", "repaired": "subrepaired", "sidecar": "submoved", "converted_sidecar": "submoved",
+             "unforced": "forced"}
 # The post name of each sentence kind of "Tracks changed" by the property of its edit, see edit_change(). A LANG_IETF
 # edit only helps word the language tag sentence.
 EDIT_NAMES = {"flag-default": "default", decide.FORCED_FLAG: "forced", decide.ORIGINAL_FLAG: "original", decide.COMMENTARY_FLAG: "commentary",
@@ -689,8 +690,8 @@ def reason(f, rec):
 
 def logged(x):
     """Whether the subtitle sentence x says the program fixed its subtitle, see LOGGED_LINES. A moved or renamed sidecar
-    counts."""
-    return x["code"] in LOGGED_LINES or (x["code"] in ("sidecar", "converted_sidecar") and bool(x.get("kept") or x.get("renamed")))
+    counts, and so does a full forced sidecar renamed, see unforced()."""
+    return x["code"] in LOGGED_LINES or (x["code"] in ("sidecar", "converted_sidecar", "unforced") and bool(x.get("kept") or x.get("renamed")))
 
 
 def fixes(f):
@@ -968,6 +969,18 @@ def garbled(x, t):
         f"{name} {GARBLED}, but the right text couldn't be worked out for sure, so they were left as they are."
 
 
+def unforced(x, t):
+    """A sidecar whose name marks it forced and that holds the whole dialogue, see subtitles.side_unforce(): renamed to
+    its name without the forced tag, or, with that name taken, to a name no player reads, or left as it was."""
+    head = f'{cap(sub_name(x["name"], x["langs"]))} hold the whole dialogue under a forced name, so players show them by themselves.'
+    held = f', because {bold(x["taken"])} is taken' if x.get("taken") else ""
+    if x.get("renamed"):
+        return f'{head} Renamed the file to {bold(x["to"])}{held}.'
+    if x.get("to") and not x.get("left"):
+        return f'{head} --apply would rename the file to {bold(x["to"])}{held}.'
+    return f'{head} AMG didn\'t rename the file, because {x["left"]}.'
+
+
 def no_match(x):
     """Why a subtitle does not belong to the audio: its words do not match, or with layout its lines do not show when
     people speak, see subtitles.sub_layout()."""
@@ -982,6 +995,7 @@ SUB_LINES = {
                             + (f' Saved their text beside the file as {bold(x["saved"])}.' if x.get("saved") else ""),
     "stays": lambda x, t: f'{cap(sub_name(x["track"], x["langs"]))} {no_match(x)}. {stays(x, t)}',
     "sidecar": lambda x, t: f'{cap(sub_name(x["name"], x["langs"]))} {no_match(x)}. {where(x)}',
+    "unforced": unforced,
     "layout": lambda x, t: f'{cap(sub_name(x["track"], x["langs"]))} {NO_LAYOUT}. They were left as they are.',
     "converted_sidecar": lambda x, t: f'{cap(sub_name(x["name"], x["langs"]))} {NO_MATCH}, so the conversion to MKV left them out. {where(x)}',
     "converted_track": lambda x, t: f'Subtitle track {x["track"][1:]} of the original file doesn\'t match what\'s said in the audio, so the '
@@ -1075,7 +1089,7 @@ sidecar_step = lambda x: WRITE if x.get("left") and not x["left"].startswith(SET
 LINE_STEPS = {
     "removed": None, "converted_track": None, "repaired": None, "layout": None, "check_times": None, "check_flash": None,
     "stays": lambda x: WRITE if x.get("kept_back") == "names" else None if x.get("kept_back") else WRITE,   # as for "garbled"
-    "sidecar": sidecar_step, "converted_sidecar": sidecar_step, "sidecar_left": sidecar_step, "garbled_sidecar": sidecar_step,
+    "sidecar": sidecar_step, "converted_sidecar": sidecar_step, "sidecar_left": sidecar_step, "garbled_sidecar": sidecar_step, "unforced": sidecar_step,
     "off": lambda x: SHIFT if x.get("offsets") or "moved" in x else None if x.get("would") else HEAR if x.get("unheard") else TEST,   # see off_line()
     "not_retimed": WRITE, "cover": WRITE,
     "garbled": lambda x: WRITE if x.get("kept_back") == "names" else None if x.get("kept_back") else WRITE if "result" in x

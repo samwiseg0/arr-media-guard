@@ -530,14 +530,11 @@ def speech(path, audio_index, cache=CACHE, gate=None, queue=None, job=None):
             audio = np.frombuffer(chunk[:len(chunk) // 2 * 2], np.int16).astype(np.float32) / 32768
             probs.append(model(np.pad(audio, (0, -len(audio) % 512))))   # the model reads frames of 512 samples
             if waits(gate, queue, job):
-                p.kill()
                 return {"yielded": True, "cached": False, "took": round(time.time() - t0, 2)}
-    except BaseException:
-        p.kill()
-        raise
-    finally:
+        p.wait()   # the read reached the end of the stream
+    finally:   # a yield or an error stops ffmpeg, or the system refused its stop, see ff.stop()
         p.stdout.close()
-        p.wait()
+        ff.stop(p)
     ff.check_stop()   # a stop killed ffmpeg, so the read is cut short
     if p.returncode:
         raise RuntimeError(f"ffmpeg exited {p.returncode} reading audio stream {audio_index}")
@@ -702,6 +699,9 @@ def lower_priority(threads):
         pass
 
 
+SAID = []   # the lines of ff.refused() in a run by path, for the JSON answer. Its stderr goes nowhere, see checks.lid_cli().
+
+
 def job_arg(v):
     """The job of queued() from the three words of --yield-job, or None."""
     return (v[0], int(v[1]), int(v[2])) if v else None
@@ -756,6 +756,8 @@ def main(argv=None):
     except Exception as e:   # the hook reads one JSON line either way
         r = {"lang": None, "prob": 0.0, "why": f"error: {e}", "samples": [], "engine": ENGINE, "model": a.model, "error": str(e)}
     r["cpu"] = round(cpu_now(), 2)   # the model load and ffmpeg too
+    if SAID:
+        r["refused"] = SAID
     print(json.dumps(r))
     return 0 if "error" not in r else 1
 
@@ -765,5 +767,7 @@ if __name__ == "__main__":
     # imports the package's subsync, and no module of the package hides a module of the venv.
     sys.path[0] = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     __package__ = "arr_media_guard"
+    from . import ff
+    ff.SAY = SAID.append
     lower_priority(WORD_THREADS if {"--words", "--langs", "--then-words", "--speech"} & set(sys.argv) else THREADS)
     sys.exit(main())

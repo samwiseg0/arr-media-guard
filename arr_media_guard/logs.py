@@ -27,6 +27,16 @@ def log(rec):
     return log_facts(rec, now.replace(microsecond=0).timestamp())
 
 
+def stop_line(line):
+    """A plain line of ff.py in the decision log, as the one of ff.refused(). A log that does not write loses the line,
+    and never the stop that wrote it."""
+    with contextlib.suppress(OSError):
+        log(dict(source="stop", result="warning", note=line, **({"job": config.JOB} if config.JOB else {})))
+
+
+ff.SAY = stop_line
+
+
 def log_facts(rec, at):
     """Keep in the store what the readers of the log need from its line rec of the time at: per path an editing line
     with no edited line after it, see checks.hook_edit_failed(), and per Plex section the time of the last analyze, see

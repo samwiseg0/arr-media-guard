@@ -180,6 +180,14 @@ def test_too_few_heard_words_give_unknown():
     assert r["verdict"] == "unknown" and "under" in r["why"], r
 
 
+def test_a_check_of_under_two_windows_says_so():
+    """A verdict needs two windows that hold MIN_WORDS heard words."""
+    for starts, why in (((), "the check judged 0 windows, and a verdict needs two"), ((100.0,), "the check judged 1 window, and a verdict needs two"),
+                        ((100.0, 800.0), "1 of 2 windows hold under 8 heard words")):
+        r = s.check(heard(starts, keep=lambda i: FIRST + GAP * i < 500), cues(RIGHT), "eng", DURATION)
+        assert (r["verdict"], r["why"]) == ("unknown", why), r
+
+
 def test_a_track_with_no_cues_gives_unknown():
     """A track the read could not take gives no verdict, never a mismatch."""
     assert run([])["verdict"] == "unknown"

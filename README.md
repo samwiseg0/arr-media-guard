@@ -397,7 +397,7 @@ it, the start check and `--selftest` print one warning that names `NOTIFICATION_
 | `repair` | File repaired | no |
 | `retime` | Subtitles retimed | no |
 | `default` | Default tracks changed, the sentence of a track edit on the default flags | no |
-| `forced` | Forced flag changed, the sentence of a track edit on the forced flags | no |
+| `forced` | Forced flag changed, the sentence of a track edit on the forced flags. Also Wrong subtitles, for a forced subtitle file that holds the whole dialogue and that AMG renamed | no |
 | `original` | Original language flag changed, the sentence of a track edit on the Original language flags | no |
 | `commentary` | Commentary flag changed, the sentence of a track edit on the commentary flags | no |
 | `tag` | Language tag changed, the sentences of a track edit on the language tags | no |

@@ -1061,6 +1061,30 @@ analysis in its own process, so no crash count covers it. A deep analysis that k
 start, and the subtitle alerts its import held wait. A count of starts would count each stop of the container too,
 because a stop ends the worker the same way.
 
+**A refused stop.** Every signal that stops a child of AMG goes through `ff.kill()`, from `ff.stop()`,
+`ff.kill_children()` and the SIGTERM of the listener and the worker. `ff.kill()` sends nothing to pid 0, pid 1 or a
+negative pid, because those name a group, init or every process. It signals the group that the child leads and then the
+child itself, and the answer of the child counts. `killpg()` succeeds when any member of the group takes the signal.
+The system can refuse such a signal with `PermissionError`. AMG then writes one decision-log warning line per child,
+with the source `stop`, the pid and the program, see `ff.refused()`. The job keeps its own event. A yield yields, a
+stop stops, a timeout times out and an error fails the job, as when the signal goes out. The child runs to its end on
+its own. A child that runs above nice 19 gets nice 19, see `ff.lower()`. A child that `ionice -c3 nice -n 19` starts
+runs there already. `ff.LEFT` keys each such child by its pid and its start time, so a new process that gets the pid of
+an old one gets its own line. A daemon thread reaps the child after it ends, and the job never waits for it.
+`subprocess.run()` kills its child at its timeout and then waits for it, so `ff.run()` runs it in a thread of its own,
+see `ff.aside()`. A refused kill there raises `PermissionError` once the child ends, and `ff.run()` raises the timeout
+it came from. The writes of a `remux.Swap` step pass `write=True`, and the job waits for each of them all the same. The
+caller removes the temp file after a stop, and a writer that opened it late would make it again in the hidden folder.
+mkvmerge and mkvextract also make a missing work folder again, so the cover read-back of `remux.resub()` passes
+`write=True` too. A read in a Swap step ends at its timeout and at a stop at once. The ffmpeg reads of the proof write
+framemd5, .bin and .srt files in the work folder, see `proof.packet_hashes()`. ffmpeg fails on a missing folder, so a
+work folder that the caller removed stays removed. The reads of an `ff.popen()` child take its pipe with `select()` and
+a deadline, see `ff.Pipe`. Each of these waits looks at a recorded stop every `ff.TICK` seconds, so a stop ends it also
+when the signal of `ff.on_stop()` was refused. A pipe that no thread reads closes before the stop, so a child that
+writes to it gets an error and ends. A read that reached the end of the pipe waits for its child, which then ends on
+its own. A thread that reads a pipe ends after the child. The helpers in the language-ID venv put their lines in their
+JSON answer, and the job writes them. After a refused SIGTERM, the listener and the worker still wait for that process.
+
 ## State
 
 `STATE_DIR/state.sqlite` holds the state: the job queue and the claimed jobs, the re-grab units and
@@ -3232,9 +3256,9 @@ text subtitle against the audio. The owner's rule is "rather no subtitle than a 
 conversion, and a `.srt` sidecar beside a Matroska file, where a program such as Bazarr writes its downloads. Its language must be the
 language of a main audio track. The check hears the track that plays when it speaks that language, else the first main
 track that does. A mismatch then hears the other audio tracks in its language, see "A subtitle of another audio
-track". A forced, commentary or picture track, a forced sidecar, a track in another language and a file under
-5 minutes are never checked. Nor is Japanese, Chinese or Thai text, which has no spaces between its words, so the
-check could never give a verdict. The check of a conversion takes the duration ffprobe reads, because mkvmerge gives an
+track". A forced, commentary or picture track, a forced sidecar under 4 cues a minute, a track in another language
+and a file under 5 minutes are never checked. Nor is Japanese, Chinese or Thai text, which has no spaces between its
+words, so the check could never give a verdict. A denser forced sidecar is checked, see "Forced sidecars". The check of a conversion takes the duration ffprobe reads, because mkvmerge gives an
 MP4 none. So a file with no such track or sidecar costs nothing. The check runs on imports and in
 the jobs a bare backfill queues. A flag backfill runs it only with `--sub-check`. `SUBTITLES` sets what an import does with it: `off` runs no check, `check`
 reads, reports and alerts and changes nothing, `fix` acts, and `deep` (the default) adds the deep analysis. An unknown
@@ -3339,6 +3363,68 @@ unknown:
 A mismatch held this way stays in the decision record as unknown, with the reason. It gets no alert, no flag change
 and no removal, because no one can act on it. A match and a timing fix still count, and the dub's own transcript, the
 "Dubtitle" track, still matches. The same rule holds for sidecars and in a conversion.
+
+**Forced sidecars.** A sidecar whose name holds the tag `forced`, as `Film.en.forced.srt` or
+`Film.forced.en.srt`, plays as a forced subtitle. Plex shows it by itself under audio in its language. Many such
+files hold the full dialogue, and some hold another language, other text, or times 1 s or more off. In one library
+about 1,070 of 1,652 such sidecars held the full dialogue. So a forced sidecar at `forced_flag_events` (4) cues a minute
+or more of the video's duration goes through the word check (`subtitles.dense_forced()`). This is the bound of a forced
+flag on a track. A sidecar under it stays out of every check, because a real forced sidecar holds a few lines. Only a
+match can change a forced sidecar. Every other one keeps its name, its times and its forced tag, with no finding and no
+alert.
+
+- A real forced sidecar is English text over foreign speech. Its words match the audio only where it holds English
+  lines, and the share below holds such a match. Elsewhere its words do not match. A wrong sidecar does not match
+  either, and the word check cannot tell the two apart. So the mismatch of a dense forced sidecar turns into unknown
+  right after the first verdicts (`subtitles.sub_held()`). No language read and no hearing of another audio
+  track runs for it. The decision record keeps the first verdict's reason.
+- A real forced sidecar holds lines only where foreign speech plays. So a dense forced sidecar picks the windows of
+  its audio track only when no other subtitle shares the track (`subtitles.Forced`). Otherwise the other subtitles pick
+  them, as in a file with no such sidecar. While another subtitle shares the track, the forced sidecar's results steer
+  the later hearings in one case only. When no other subtitle has a small fix, its own small fix picks the windows of
+  the line. So the other subtitles keep their windows and verdicts. A real forced sidecar whose lines sit away from
+  the windows does not match there and keeps its name.
+- A real forced sidecar can pass the bound when foreign speech fills much of the video. So when the file holds a full
+  subtitle of its language, the sidecar must hold 90 percent or more of that subtitle's spoken lines
+  (`subtitles.forced_sides()`, `FORCED_SHARE`). A full subtitle is a SubRip, ASS, SSA or WebVTT track in a full, SDH
+  or dub role, or a sidecar of its language whose name does not mark it forced, at 4 cues a minute or more. The one
+  with the most cues counts. On an import and in a conversion, a text track of its language whose lines do not read
+  and that has no frame count may be full, so with no other full subtitle it counts. `--sub-check` and the deep
+  analysis read every track whole, so there a track with no line is empty. A spoken line holds two content words or
+  more, with sound tags, speaker labels and song lyrics left out. The sidecar holds it when its cues within 2 s of the
+  line hold half of its words or more. Each side moves by its own fix first. In the library study two real forced
+  sidecars held 0.75 and 0.85 of such a track by the study's measure, so the margin under 90 percent is 0.05. A full
+  transcript can hold less. One held 0.66 and keeps its forced name. The 13 full sidecars that pass in AMG's own check
+  held 0.967 to 1.0. Under 90 percent, or when the track's lines do not read, the sidecar keeps its name and times.
+  Its verdict is then unknown, and the decision record keeps the share in `forced`. An import reads only the tracks
+  the Cues index, so a later `--sub-check` or deep analysis judges the rest.
+- A sidecar whose words match and that passes the share holds the full dialogue. It gets new times when it needs them,
+  as any sidecar, and then loses the forced tag of its name. `Film.en.forced.srt` and `Film.forced.en.srt` both become
+  `Film.en.srt` (`subtitles.side_unforce()`). This is the sidecar form of the forced-flag clear of a track. The rename
+  keeps the bytes, as a mismatch's rename does, so it needs no kept original and runs at any `KEEP_ORIGINALS_DAYS`. A
+  file with the same bytes under the plain name counts as free, and a sidecar the run renames away frees its name, in a
+  dry run too. When another file holds the plain name, the sidecar gets a name players skip,
+  `<base>.<lang>.forced.srt.txt`, numbered as a mismatch's name. So no sidecar of other bytes is removed. The fix goes
+  to the decision log, and it posts as `forced` when `NOTIFICATION_POSTS` lists it. Its match also makes it a reference
+  of the reference timing for another subtitle, as any sidecar whose words match (`reference_timing` version 3).
+- A conversion checks a dense forced sidecar in the same way, with the same helpers (`convert.convert_subs()`). The
+  source's built-in text tracks that the conversion reads count as full subtitles, MP4 timed text included, and so do
+  the plain sidecars beside it. A track that does not pair with mkvmerge's list, a broken track, and a track whose
+  read fails have no lines and no frame count, so they hold the sidecar. A sidecar that passes the share goes into the
+  MKV with no forced flag, and `repack.sidecars_unforced` names it. Under the share, beside a track that is not read,
+  with no verdict, or with words that do not match, it goes in with its forced flag and times, as before.
+- A forced sidecar in a language no main audio track speaks gets no word check, so it never counts as full. It stays
+  out of the reference timing and the speech layout, as before.
+- The bound and the share follow a library study of 2026-12. A check of 35 of its sidecars gave the study's verdicts,
+  with five kinds of difference. A matching sidecar 1 s or more off gets new times only when the word check finds a
+  fix, and else an alert says its times are off. A copy of a text track stays under the plain name, because AMG
+  removes no duplicate. AMG moves nothing into a hidden folder. A sidecar with no verdict from the word check keeps its
+  forced name, as 11 of the 35 did. Two of them are the real forced ones, at 0.75 and 0.85 of the track. A sidecar of
+  other text or another language keeps its forced name too. In a later check of 32 of the 35, four such sidecars got
+  a mismatch and keep their names. Every other sidecar and every other subtitle of those files got the same result.
+  With the plain sidecars in the share, two full sidecars of that check keep their forced names. Their times are off
+  with no fix, 1.1 s to 6 s late in one and 14.8 s early in the other. So they hold 0.63 and 0.05 of the lines of the
+  plain sidecar beside them, which is in time.
 
 **A subtitle of another audio track.** A file can hold more than one audio track in the subtitle's language: a
 commentary, or a second main track with its own words. A subtitle of that track can have no title and no commentary
@@ -3563,8 +3649,10 @@ seconds early to 1.5 seconds late against the speech, so the rule takes the wind
   `proof.glued_cue()`. A player shows that text as a cue of its own, and a rewrite would keep its old time. The program
   that wrote it, such as Bazarr, can download the same wrong file again, and the hook does not tell it. A later check
   renames it again.
+- A forced sidecar that holds the full dialogue loses the forced tag of its name, see "Forced sidecars".
 - In a conversion, a sidecar that does not match is not muxed. It gets the same name, or with every name taken moves
-  into `.<NAME>-originals`, and with `KEEP_ORIGINALS_DAYS` 0 it stays beside the file.
+  into `.<NAME>-originals`, and with `KEEP_ORIGINALS_DAYS` 0 it stays beside the file. A forced sidecar that holds the
+  full dialogue goes into the MKV with no forced flag, see "Forced sidecars".
   A built-in track that does not match is left out of the remux, and
   the proof leaves it out too. The conversion then keeps the original in `.<NAME>-originals`, as a forced conversion does, and
   the alert names it. With `KEEP_ORIGINALS_DAYS` 0, or no place to keep it, the track stays in, and the check of the new

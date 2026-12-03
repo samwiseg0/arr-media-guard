@@ -14,7 +14,7 @@ lines below info. pyav() gives PyAV objects that allow their known attributes an
 hook refuses a start of ffmpeg or ffprobe, or an import of PyAV, from any other module of the package, and a start of
 a program that ff.py does not allow. This module needs only the standard library, so the scripts of the language-ID
 venv import it too."""
-import collections, contextlib, enum, fractions, json, os, re, signal, subprocess, sys, tempfile, time, types
+import collections, contextlib, enum, fractions, json, os, re, select, signal, subprocess, sys, tempfile, threading, time, types
 
 # A use: names, the times it may read: "section.field" of ffprobe (packet.pts_time), a channel (a muxer, a filter, a
 # bitstream filter or an option that gives a time, such as framemd5, showinfo, setts, progress or seek),
@@ -635,7 +635,8 @@ def on_stop(signum, _):
     the children of the process, so it never leaves a lock held. CPython runs a handler between any two bytecodes of
     the main thread, also inside a with block of the standard library, and a raise there skips its release. While held
     and outside a Swap the stop only asks, and the step in flight ends. Else it records term, kills each child with
-    SIGKILL, and the next check_stop() raises."""
+    SIGKILL, and the next check_stop() raises. A child that refuses the kill runs on, and each wait for a child looks
+    at term every TICK seconds, see aside(), Pipe and checks.watch()."""
     if STOP["held"] and not STOP["cut"]:
         STOP["asked"] = True
         return
@@ -664,41 +665,222 @@ def held_off():
         STOP["term"] = STOP["term"] or term
 
 
-def kill(pid):
-    """SIGKILL the child pid, and its whole process group when it leads one, as a child of its own session does."""
-    for f in (os.killpg, os.kill):
-        try:
-            return f(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+def kill(pid, sig=signal.SIGKILL):
+    """Send sig to the child pid, and to the process group it leads, as a child of its own session leads one. The result
+    is the one of pid: False when the system refuses the signal to pid, see refused(), and True when the signal went out
+    or pid is gone. killpg() succeeds when any member of the group takes the signal, so pid then gets sig on its own
+    too, and its answer counts. A refused killpg() refused every member, pid too. The second signal to a leader changes
+    nothing for SIGKILL. A second SIGTERM runs the AMG handler again. It records the same stop, and on_stop() kills the
+    children of its process again. Pid 0, pid 1 and a negative pid name a group, init or every process, so kill() sends
+    them nothing and returns True. It uses os calls only, so a signal handler may call it."""
+    if pid <= 1:
+        return True
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:   # pid leads no group
+        pass
+    except PermissionError:
+        return False
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return False
+    return True
+
+
+def children(task):
+    """The pids of the children that the thread task of this process started. It reads /proc with os calls only."""
+    try:
+        fd = os.open(f"/proc/self/task/{task}/children", os.O_RDONLY)
+    except OSError:   # a thread that ended meanwhile
+        return []
+    try:
+        return [int(pid) for pid in os.read(fd, 1 << 16).split()]
+    finally:
+        os.close(fd)
 
 
 def kill_children():
-    """SIGKILL every child of this process, of each of its threads. It reads them from /proc with os calls only, so a
-    signal handler may call it."""
-    for t in os.listdir("/proc/self/task"):
-        try:
-            fd = os.open(f"/proc/self/task/{t}/children", os.O_RDONLY)
-        except OSError:   # a thread that ended meanwhile
-            continue
-        try:
-            pids = os.read(fd, 1 << 16).split()
-        finally:
-            os.close(fd)
-        for pid in pids:
-            kill(int(pid))
+    """SIGKILL every child of this process, of each of its threads, and return the pids that refused, see kill(). It
+    uses os calls only, so a signal handler may call it. The code that waits for each child reaps it."""
+    return [pid for t in os.listdir("/proc/self/task") for pid in children(t) if not kill(pid)]
 
 
-def run(use, argv, **kw):
+SAY = lambda line: print(f"arr-media-guard: {line}", file=sys.stderr, flush=True)   # logs.py writes it to the decision log
+LEFT = set()   # (pid, start time) of each child that refused its stop, see started(), so refused() logs each process once
+TICK = 0.5   # seconds between two looks at a recorded stop and at the time limit while AMG waits for a child
+NOW = time.monotonic   # the clock of a child's timeout, bound at import as subprocess binds it, so a stand-in for time.monotonic never moves it
+
+
+def started(pid):
+    """The start time of the process pid in clock ticks after boot, field 22 of /proc/pid/stat, or None when it is gone.
+    With its pid it names one process, also after the kernel gives the pid to a new process."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def refused(pid):
+    """Log once that the system refused AMG's stop of its child pid, with the program that /proc names, and return the
+    key of pid in LEFT. A child that runs above nice 19 then gets it, see lower(). A child that "ionice -c3 nice -n 19"
+    starts runs there already."""
+    key = (pid, started(pid))
+    if key in LEFT:
+        return key
+    LEFT.add(key)
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            name = f.read().strip()
+    except OSError:
+        name = "gone"
+    SAY(f"The system refused AMG's stop of its own child process {pid} ({name}). A security module refused the signal. "
+        "The process runs to its end on its own.")
+    with contextlib.suppress(OSError):
+        if os.getpriority(os.PRIO_PROCESS, pid) < 19:
+            lower(pid)
+    return key
+
+
+def lower(pid):
+    """Set the child pid to nice 19, and its whole process group when it leads one. The kernel derives the disk priority
+    of a process with no ionice class from its nice value, so its disk reads drop to the lowest best-effort level too.
+    Linux sets the nice value of one thread at a time, so each thread of pid gets it."""
+    with contextlib.suppress(OSError):
+        if os.getpgid(pid) == pid:
+            return os.setpriority(os.PRIO_PGRP, pid, 19)
+        for t in os.listdir(f"/proc/{pid}/task"):
+            with contextlib.suppress(OSError):
+                os.setpriority(os.PRIO_PROCESS, int(t), 19)
+
+
+def stop(p, then=None):
+    """End the child p, a Popen of this process: SIGKILL it while it runs, see kill(), reap it and run then(). Returns
+    True. When the system refuses the signal, p runs to its end on its own. refused() logs it, and a daemon thread reaps
+    p and runs then() after p ends. stop() then returns False at once, so the caller never waits for p. then() ends what
+    still reads from p, as the thread of its pipe. Each stop() of one p takes the same then(), which runs once. A pipe
+    that no thread reads closes before stop(), so a child that writes to it gets an error and never blocks."""
+    if getattr(p, "ff_left", False):
+        return False
+    if p.poll() is None and not kill(p.pid):
+        p.ff_left = refused(p.pid)
+        threading.Thread(target=reap, args=(p, then), name=f"reap {p.pid}", daemon=True).start()
+        return False
+    p.wait()
+    if then and not getattr(p, "ff_ended", False):
+        p.ff_ended = True
+        then()
+    return True
+
+
+def reap(p, then):
+    """The thread of stop() for a child that refused its stop: wait for p to end, reap it and run then()."""
+    p.wait()
+    LEFT.discard(p.ff_left)
+    if then:
+        then()
+
+
+def aside(f, halt, timeout=None, cmd=None, wait=False):
+    """f() in a daemon thread, and its result, or its exception. This thread waits for it and looks at a recorded stop
+    every TICK seconds, see check_stop(). TICK seconds past timeout it raises TimeoutExpired of cmd, so f() times out
+    first when it can. On that, on a stop and on any other exception here, halt(thread) stops the child that f() waits
+    for. halt() True: this thread waits for f() to end, then raises. halt() False, as when the system refused the stop:
+    it raises at once, and f() reaps the child after the child ends. With wait, as for a write of a remux.Swap step, it
+    waits for f() all the same. The caller then removes the temp file, and a writer that opened it late would make it
+    again."""
+    box, end = {}, None if timeout is None else NOW() + timeout + TICK
+
+    def call():
+        try:
+            box["r"] = f()
+        except BaseException as ex:
+            box["ex"] = ex
+    t = threading.Thread(target=call, name=f"aside {threading.get_ident()}", daemon=True)   # named after the thread it serves
+    t.start()
+    try:
+        while t.is_alive():
+            t.join(TICK)
+            check_stop()
+            if end is not None and t.is_alive() and NOW() > end:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+    except BaseException:
+        if halt(t) or wait:
+            t.join()
+        raise
+    if "ex" in box:
+        raise box["ex"]
+    return box["r"]
+
+
+def halt(t):
+    """Stop each child that the thread t started, see kill(). False when the system refused one, see refused()."""
+    left = [pid for pid in children(t.native_id) if not kill(pid)]
+    for pid in left:
+        refused(pid)
+    return not left
+
+
+class Pipe:
+    """The stdout pipe of the child p, read in this thread with select(). A read looks at a recorded stop and at the
+    time limit every TICK seconds, so it never waits past either, also when the system refuses the stop of p. Past
+    timeout seconds from the start a read raises TimeoutExpired, and the caller then stops p, see stop()."""
+
+    def __init__(self, p, timeout):
+        self.fd, self.args, self.timeout, self.end, self.buf = p.stdout.fileno(), p.args, timeout, NOW() + timeout, bytearray()
+
+    def fill(self):
+        """Add the next bytes of the pipe to buf. False at the end of the pipe."""
+        while True:
+            check_stop()
+            left = self.end - NOW()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(self.args, self.timeout)
+            if select.select([self.fd], [], [], min(left, TICK))[0]:
+                got = os.read(self.fd, 1 << 16)
+                self.buf += got
+                return bool(got)
+
+    def lines(self):
+        """Each line of the pipe as text, with no newline."""
+        while self.fill():
+            *done, self.buf = self.buf.split(b"\n")
+            yield from (x.decode(errors="replace") for x in done)
+        if self.buf:
+            yield self.buf.decode(errors="replace")
+
+    def read(self, n):
+        """The next n bytes of the pipe, or fewer at its end."""
+        while len(self.buf) < n and self.fill():
+            pass
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+
+def run(use, argv, write=False, **kw):
     """subprocess.run(argv, **kw) for use, see check(). A stream that ff.py must filter comes back as text, else the
-    call raises. The output then keeps only what the use may read, and the result holds ff_use for loads(). A stop
-    that cut the step raises once the child is reaped, see check_stop()."""
+    call raises. The output then keeps only what the use may read, and the result holds ff_use for loads(). The run
+    goes in a thread of its own, see aside(), so a recorded stop and the timeout end the wait also when the system
+    refuses the stop of the child. write marks a write of a remux.Swap step, which waits for its writer all the same.
+    A stop that cut the step raises once the child is reaped, see check_stop()."""
     door(argv, kw)
     o = check(use, argv, kw.get("env"))
     for s in sorted(need(use, o) if o else ()):
         if not as_text(kw, s):
             refuse(f"{use} gets its {s} back as bytes, in a file or in a pipe ff.py does not read, so ff.py cannot filter it")
-    r = subprocess.run(argv, **kw)
+
+    def launch():   # audit() allows a start of ffmpeg or ffprobe from here
+        try:
+            return subprocess.run(argv, **kw)
+        except PermissionError as ex:   # the system refused the kill of subprocess.run() at the timeout, and the child has ended
+            if isinstance(ex.__context__, subprocess.TimeoutExpired):
+                raise ex.__context__ from None
+            raise
+    r = aside(launch, halt, kw.get("timeout"), argv, write)
     check_stop()
     if use is not None:   # another tool, as mkvmerge through checks.run_bounded()
         tidy(use, o, r, kw.get("cwd"))
@@ -833,7 +1015,7 @@ def audit(event, args):
         f = start
         while f and not inside(f.f_code.co_filename):
             f = f.f_back
-        if f and os.path.basename(f.f_code.co_filename) == "ff.py" and f.f_code.co_name in ("run", "popen") or not f and caller(start):
+        if f and os.path.basename(f.f_code.co_filename) == "ff.py" and f.f_code.co_name in ("launch", "popen") or not f and caller(start):
             return
         refuse(f"{where(f)} starts {name} outside ff.run() and ff.popen()")
     f = caller(start)   # the code that calls subprocess, so a test's stand-in for serve.spawn() passes

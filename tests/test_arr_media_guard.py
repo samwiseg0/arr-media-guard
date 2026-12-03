@@ -86,6 +86,7 @@ def lock_changes(ops, names=LOCK_NAMES):
 REAL_CLOCK = time.time   # the env fixture fakes time.time, and the hearings of fake_lid() log on the real clock
 REAL_MKVMERGE, REAL_WINDOW, REAL_WHOLE_PLAN = hook.mkvmerge, hook.window, hook.whole_plan   # the env fixture fakes them, a test with real files needs them
 REAL_FORK, REAL_EXIT, REAL_RUN = os.fork, os._exit, subprocess.run   # the fixture fakes them, the job process tests need them
+NO_PID = (1 << 22) + 1   # the pid of a fake child: above the kernel's PID_MAX_LIMIT, so no process has it and no signal reaches one
 # The policy is the example policy file.
 with open(os.path.join(FILES, "examples", "policy.json")) as _f:
     POLICY = json.load(_f)
@@ -3499,7 +3500,7 @@ def lid(env, monkeypatch, tmp_path, answer):
     real = hook.subprocess.Popen
 
     class Run:
-        pid = 0
+        pid, stdout = NO_PID, io.StringIO()
         def __init__(self, argv, **kw):
             self.argv, self.kw = argv, kw
             assert kw.get("start_new_session")   # its own process group, so a timeout kills every ffmpeg it started
@@ -3700,7 +3701,7 @@ def test_each_background_worker_has_a_turn_at_the_model_and_an_import_still_goes
     seen = []
 
     class P:
-        pid = 1
+        pid, stdout = NO_PID, io.StringIO()
         def __init__(self, argv, **k): seen.append(argv)
         def communicate(self, timeout=None): return ('{"lang": "eng"}', "")
         def poll(self): return 0
@@ -5486,7 +5487,7 @@ def test_a_cover_track_is_a_still_image_whose_every_frame_is_the_same(cover_mkvs
 
 
 @pytest.mark.parametrize("name", ["one-first.mkv", "same-second.mkv"])
-def test_a_cover_track_becomes_a_cover_attachment(cover_mkvs, tmp_path, settings, monkeypatch, name):
+def test_a_cover_track_becomes_a_cover_attachment(cover_mkvs, tmp_path, settings, monkeypatch, name, swap_writes):
     """The remux leaves the cover track out and adds its image as cover.jpg. Every kept track matches packet for packet,
     and keeps its UID and flags. Tracks comes before the first Cluster, and every packet sits within 1 s of its time.
     The track order names the kept tracks only. A dry run says what --apply would do. The read before the remux hashes
@@ -5517,6 +5518,7 @@ def test_a_cover_track_becomes_a_cover_attachment(cover_mkvs, tmp_path, settings
     b = open(path, "rb").read(1 << 20)
     assert 0x1654AE6B in [i for i, _, _ in hook.arr_decide.front(b, hook.arr_decide.segment_start(b)[0])]   # Tracks before the first Cluster
     assert max(file_lags(path).values()) <= 1.0, file_lags(path)
+    assert swap_writes and all(w for _, w in swap_writes), swap_writes
 
 
 def test_a_cover_move_that_does_not_prove_keeps_the_original(cover_mkvs, tmp_path, settings, monkeypatch):
@@ -6363,8 +6365,10 @@ def test_scan_state_moves_only_over_checked_files():
 def test_a_parallel_scan_stops_cleanly_and_a_restart_never_skips(env, monkeypatch, tmp_path):
     scan_library(monkeypatch, tmp_path, 4)
     base = os.path.join(hook.CFG.state_dir, "video-scan-radarr")
-    killed, stopping, seen = threading.Event(), [True], []
-    monkeypatch.setattr(hook, "kill_children", killed.set)
+    killed, stopping, seen, said = threading.Event(), [True], [], []
+    monkeypatch.setattr(hook.ff, "kill_children", lambda: killed.set() or [NO_PID])   # a child that refused its stop
+    monkeypatch.setattr(hook.ff, "SAY", said.append)
+    monkeypatch.setattr(hook.ff, "LEFT", set())
 
     def check(path, dur, again=False, hp=None, pcm=None, by=None):
         name = os.path.basename(path); seen.append(name)
@@ -6380,6 +6384,7 @@ def test_a_parallel_scan_stops_cleanly_and_a_restart_never_skips(env, monkeypatc
     hook.main(["--backfill", "radarr", "--check-video", "--workers", "4"])
     assert scan_state(base)["done"] == [102, 103, 104] and scan_state(base)["last"] == -1
     assert sorted(r["ids"]["file_id"] for r in log_lines(env)) == [102, 103, 104]   # no line for the dropped file
+    assert [x.split(" (")[0] for x in said] == [f"The system refused AMG's stop of its own child process {NO_PID}"]
     assert "BROKEN" not in open(base + ".txt").read()
     stopping[0] = False
     hook.main(["--backfill", "radarr", "--check-video", "--workers", "2"])   # the restart checks only the dropped file
@@ -6414,7 +6419,7 @@ def test_scan_locks_are_shared_and_a_waiting_edit_blocks_new_ones(env):
 
 def test_kill_children_ends_a_child_process():
     p = subprocess.Popen(["sleep", "30"])
-    hook.kill_children()
+    assert hook.ff.kill_children() == []
     assert p.wait(timeout=5) == -signal.SIGKILL
 
 
@@ -6597,6 +6602,27 @@ def real_fork():
 
 def real_wait(seconds):
     threading.Event().wait(seconds)   # time.sleep is the fixture's fake clock
+
+
+@pytest.fixture
+def swap_writes(monkeypatch):
+    """Wraps ff.run() and yields [(targets, write)] for each call in a remux.Swap that writes where the caller removes
+    after a stop: the temp file's folder, and a work folder of runner.work_dir() for mkvmerge, mkvextract and
+    mkvpropedit, which make a missing folder again. ffmpeg fails on a missing folder, so a proof read there is left
+    out. Each such call must pass write=True, so the job waits for it after a refused stop, see ff.aside()."""
+    real, seen = hook.ff.run, []
+
+    def run(use, argv, write=False, **kw):
+        tool = next((os.path.basename(str(a)) for a in argv if os.path.basename(str(a)) in hook.gate.TOOLS), None)
+        state = os.path.abspath(hook.CFG.state_dir)
+        work = lambda t: tool != "ffmpeg" and os.path.dirname(os.path.dirname(os.path.abspath(t))) == state and \
+            os.path.basename(os.path.dirname(t)).startswith(".")
+        ours = [t for t in hook.gate.targets(argv) if os.path.basename(os.path.dirname(t)) == hook.CFG.hide_dir or work(t)]
+        if hook.ff.STOP["cut"] and ours:
+            seen.append((ours, write))
+        return real(use, argv, write=write, **kw)
+    monkeypatch.setattr(hook.ff, "run", run)
+    yield seen
 
 
 @pytest.fixture
@@ -6788,6 +6814,44 @@ def test_sigterm_requeues_the_jobs_in_flight_and_leaves_no_child(pool, monkeypat
     assert not os.path.exists(f"/proc/{child}")   # the sleep went with its job process
     assert hook.queued() == [name] and not claimed() and not [r for r in log_lines(pool) if "outcome" in r]
     assert [r["note"] for r in log_lines(pool)] == ["stopped by SIGTERM, 0 Plex analyze requests kept for the next worker"]
+
+
+def test_a_refused_sigterm_to_a_job_process_is_logged_and_the_coordinator_waits_for_it(pool, monkeypatch, tmp_path):
+    """The coordinator stops its job processes with SIGTERM. A refused one gets the line, and the coordinator waits for
+    the job process, which runs its job to the end."""
+    (path,) = films(pool, 1)
+    pidfile, said = tmp_path / "job.pid", tmp_path / "said.txt"
+    def check(path, j, edits, runtime=0):   # the job process writes its pid, then runs on for 2 seconds
+        pidfile.write_text(str(os.getpid()))
+        REAL_RUN(["sleep", "2"])
+        return None, [], []
+    monkeypatch.setattr(hook, "check_audio", check)
+    enqueue(pool, 0, path, owner="1")
+    coordinator = real_fork()
+    if not coordinator:   # the worker in its own process, so the SIGTERM never reaches pytest
+        try:
+            def refuse(f):   # refuse each SIGTERM to another process, as a security module does
+                def call(pid, sig):
+                    if sig == signal.SIGTERM and pid != os.getpid():
+                        raise PermissionError(13, "Permission denied")
+                    return f(pid, sig)
+                return call
+            os.kill, os.killpg = refuse(os.kill), refuse(os.killpg)
+            hook.ff.SAY = lambda line: said.open("a").write(line + "\n")
+            run_worker()
+        finally:
+            REAL_EXIT(0)
+    for _ in range(200):
+        if pidfile.exists() and pidfile.read_text(): break
+        real_wait(0.05)
+    os.kill(coordinator, signal.SIGTERM)
+    for _ in range(200):
+        done, status = os.waitpid(coordinator, os.WNOHANG)
+        if done: break
+        real_wait(0.05)
+    assert done and os.waitstatus_to_exitcode(status) == 0
+    lines = said.read_text().splitlines()
+    assert [x.split(" (")[0] for x in lines] == [f"The system refused AMG's stop of its own child process {pidfile.read_text()}"]
 
 
 def test_sigterm_waits_for_mkvpropedit(tmp_path):
@@ -7893,7 +7957,7 @@ def test_a_front_seekhead_that_lists_itself_is_valid(layouts, tmp_path):
 
 
 @pytest.mark.parametrize("name", ["long.mkv", "nocues.mkv", "seekhead.mkv"])
-def test_a_header_repair_writes_the_header_from_the_streams(mkvs, tmp_path, monkeypatch, settings, name):
+def test_a_header_repair_writes_the_header_from_the_streams(mkvs, tmp_path, monkeypatch, settings, name, swap_writes):
     settings(log=str(tmp_path / "log.jsonl"))
     path = tmp_path / "Movie (2000)" / name; path.parent.mkdir(); shutil.copy(mkvs / name, path); os.chmod(path, 0o640)
     if name == "seekhead.mkv":
@@ -7908,6 +7972,7 @@ def test_a_header_repair_writes_the_header_from_the_streams(mkvs, tmp_path, monk
     assert os.stat(path).st_mode & 0o777 == 0o640 and hook.track_list(new) == hook.track_list(j)
     assert [t["properties"]["uid"] for t in new["tracks"]] == [t["properties"]["uid"] for t in j["tracks"]]
     assert name != "seekhead.mkv" or [t[0] for t in hook.track_list(new)] == ["subtitles", "audio", "video"]
+    assert swap_writes and all(w for _, w in swap_writes), swap_writes
 
 
 # The track properties the ffmpeg subtitle remux of 1.4.0 to 2.17.0 put back with mkvpropedit, as (mkvmerge -J, mkvpropedit)
@@ -11861,10 +11926,12 @@ def test_backfill_conversions_run_side_by_side_and_swap_under_the_exclusive_lock
     real_run = hook.subprocess.run
 
     def run(argv, **kw):
+        me = threading.current_thread()   # ff.run() runs it in a thread named after the thread it serves, see ff.aside()
+        who = int(me.name.split()[1]) if me.name.startswith("aside ") else me.ident
         if argv[0] == "mkvpropedit":
-            locks.append(("mkvpropedit", held.get(threading.get_ident())))
+            locks.append(("mkvpropedit", held.get(who)))
         if "mkvmerge" in argv:
-            locks.append(("remux", held.get(threading.get_ident())))
+            locks.append(("remux", held.get(who)))
         return real_run(argv, **kw)
     monkeypatch.setattr(hook.subprocess, "run", run)
     real_link = os.link
@@ -15721,7 +15788,7 @@ def test_a_convert_run_keeps_the_unreadable_notice_in_its_decision_line(env, mon
     assert [u for m, u, b in env["http"] if m == "POST"] == []
 
 
-def test_a_real_file_is_converted_renamed_and_its_sidecars_go(convertible, tmp_path, monkeypatch, settings):
+def test_a_real_file_is_converted_renamed_and_its_sidecars_go(convertible, tmp_path, monkeypatch, settings, swap_writes):
     """convert() end to end on a copy, with the app's re-link faked: the new .mkv holds the sidecars, and the MP4, the
     sidecars and every temp file are gone. When the app does not take the new file, everything is back as it was."""
     settings(log=str(tmp_path / "log.jsonl"), state_dir=str(tmp_path))
@@ -15744,6 +15811,7 @@ def test_a_real_file_is_converted_renamed_and_its_sidecars_go(convertible, tmp_p
             continue
         assert (result, now, os.listdir(folder)) == ("repacked", str(folder / "Movie (2020).mkv"), ["Movie (2020).mkv"]), (result, info)
         assert [t["type"] for t in hook.mkvmerge(now)["tracks"]] == ["video", "audio", "subtitles", "subtitles", "subtitles", "subtitles"]
+    assert swap_writes and all(w for _, w in swap_writes), swap_writes
 
 
 def real_convert(convertible, tmp_path, monkeypatch):
@@ -17092,13 +17160,14 @@ def srt_text(cs):
 
 
 def test_a_sidecar_beside_an_mkv_that_does_not_match_gets_a_name_no_player_reads(env, monkeypatch, tmp_path):
-    """The sidecar's bytes stay beside the video as <base>.en.mismatch.srt.txt, see subtitles.side_rename()."""
-    sidecar_film(env, monkeypatch, tmp_path, _en_srt=talk.cues(talk.OTHER), _en_forced_srt=talk.cues(talk.OTHER))
+    """The sidecar's bytes stay beside the video as <base>.en.mismatch.srt.txt, see subtitles.side_rename(). A forced
+    sidecar under forced_flag_events cues a minute is never checked."""
+    sidecar_film(env, monkeypatch, tmp_path, _en_srt=talk.cues(talk.OTHER), _en_forced_srt=talk.cues(talk.OTHER)[:60])
     hook.main([])
     rec = decided(env)
     side, to = env["path"][:-4] + ".en.srt", env["path"][:-4] + ".en.mismatch.srt.txt"
-    assert set(rec["subcheck"]) == {os.path.basename(side)}   # a forced sidecar is never checked
-    assert not os.path.exists(side) and os.path.exists(env["path"][:-4] + ".en.forced.srt")
+    assert set(rec["subcheck"]) == {os.path.basename(side)}
+    assert not os.path.exists(side) and open(env["path"][:-4] + ".en.forced.srt").read() == srt_text(talk.cues(talk.OTHER)[:60])
     (e,), = [rec["sidecars"]]
     assert (e["result"], e["to"]) == ("renamed", os.path.basename(to)) and "kept" not in e and open(to).read() == srt_text(talk.cues(talk.OTHER)), e
     assert [r["result"] for r in log_lines(env) if r.get("path") == side] == ["sidecar renamed"]
@@ -17327,7 +17396,7 @@ def test_convert_subs_leaves_out_what_does_not_match(monkeypatch, settings, tmp_
     srt = lambda cs: "".join(f"{i}\n{stamp(a)} --> {stamp(b)}\n{t}\n\n"
                              for i, (a, b, t) in enumerate(cs, 1))
     for name, cs in (("Film A (1979).en.srt", talk.cues(talk.OTHER)), ("Film A (1979).en.sdh.srt", talk.cues(talk.RIGHT, offset=2.0)),
-                     ("Film A (1979).en.forced.srt", talk.cues(talk.OTHER))):   # a forced sidecar is never checked
+                     ("Film A (1979).en.forced.srt", talk.cues(talk.OTHER)[:40])):   # a forced sidecar under 4 cues a minute is never checked
         (video.parent / name).write_text(srt([(round(a), round(b), t) for a, b, t in cs]))
     subs = hook.sidecar_subs(str(video))
     j = sub_probe(("eng", False, {}), audio=(("eng", True),))
@@ -21723,7 +21792,7 @@ def test_a_sidecar_s_moves_go_to_its_rewrite_in_file_order(env, monkeypatch, tmp
     plans, fixed = [], []
     monkeypatch.setattr(REMUX, "time_plan", lambda cues, fix, blocks, ends=None, ass=False, starts=None: plans.append(
         ([c[0] for c in cues], fix, len(starts or ()), ends, ass)) or ["plan"])
-    monkeypatch.setattr(hook, "sidecar_fix", lambda sides, sync, apply, app, source, ends=None, timed=None, video=None, taken=(): fixed.append((sorted(sides), timed))
+    monkeypatch.setattr(hook, "sidecar_fix", lambda sides, sync, apply, app, source, ends=None, timed=None, video=None, taken=(), unforce=None: fixed.append((sorted(sides), timed))
                         or [{"name": n, "action": "retime", "why": "x", "result": "dry run"} for n in sides])
     hook.main(["--sub-time", env["path"]])
     rec = decided(env)
@@ -22369,10 +22438,12 @@ def test_a_match_the_whole_file_timing_does_not_clear_is_no_reference(env, monke
 
 
 def test_a_forced_sidecar_stays_out_of_the_reference_timing(env, monkeypatch):
-    sub_time_film(env, monkeypatch, [("eng", False, {})], {"s1": REF}, sides={".fr.forced.srt": REF, ".fr.srt": REF})
+    """A forced sidecar in a language no main audio track speaks gets no word check, so it never counts as full. It
+    stays out of the reference timing and the speech layout at any density, so it keeps its times."""
+    sub_time_film(env, monkeypatch, [("eng", False, {})], {"s1": REF}, sides={".fr.forced.srt": REF[:60], ".de.forced.srt": REF, ".fr.srt": REF})
     hook.main(["--sub-time", env["path"]])
-    names = sorted(decided(env)["subtime"])
-    assert names == ["Film A (1979) WEBDL-1080p.fr.srt"], names
+    rec = decided(env)
+    assert sorted(rec["subtime"]) == ["Film A (1979) WEBDL-1080p.fr.srt"] and "sidecars" not in rec, rec["subtime"]
 
 
 # --- subtitle tracks the Cues do not index, and WebVTT flash --------------------------------------------------------
@@ -23650,7 +23721,7 @@ def test_lid_cli_passes_the_sweep_group_and_where_to_yield(env, monkeypatch):
     seen = []
 
     class P:
-        pid = 1
+        pid, stdout = NO_PID, io.StringIO()
         def __init__(self, argv, **k): seen.append(argv)
         def communicate(self, timeout=None): return ('{"windows": []}', "")
         def poll(self): return 0
@@ -24349,7 +24420,7 @@ def test_a_background_job_yields_only_for_a_slot_an_import_can_take(env, monkeyp
     seen = []
 
     class P:
-        pid = 1
+        pid, stdout = NO_PID, io.StringIO()
         def __init__(self, argv, **k): seen.append(argv)
         def communicate(self, timeout=None): return ('{"spans": []}', "")
         def poll(self): return 0

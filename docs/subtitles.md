@@ -17,6 +17,14 @@ A track that does not match leaves the file only when its text reads as its lang
 its text reads as another language. Else it stays and loses its default and forced flags. AMG saves the text of a
 removed track beside the video, as `Episode.eng.mismatch.srt.txt`.
 
+A sidecar named forced, as `Film.en.forced.srt`, plays by itself under audio in its language. AMG checks one that holds
+4 lines a minute or more, because many such files hold the whole dialogue. One whose words match loses the forced tag,
+so `Film.en.forced.srt` becomes `Film.en.srt`. When the file holds a full text track or a full plain sidecar of the
+same language, the forced sidecar must hold 90 percent of that subtitle's spoken lines, else it keeps its name. When
+`Film.en.srt` holds other text, the sidecar gets `Film.en.forced.srt.txt`, which players skip. A conversion muxes such a sidecar into the MKV with no
+forced flag. A forced sidecar whose words do not match keeps its name. A real forced subtitle translates other speech,
+so AMG cannot tell it from a wrong file. [design.md](design.md#subtitle-match), "Forced sidecars", has the rules.
+
 ## Levels
 
 Set `SUBTITLES` in the env file. The default is `deep`.

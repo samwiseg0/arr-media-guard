@@ -80,6 +80,13 @@ class Cut(list):
     track, see sub_reference()."""
 
 
+class Forced(list):
+    """The cues of a dense forced sidecar, see dense_forced() and item_cues(). A real forced sidecar holds lines only
+    where foreign speech plays. So its cues pick the windows of its audio track only when it is the track's only item,
+    see sub_groups(). While another item shares the track, its results steer the later hearings in one case only. When
+    no other item has a small fix, its own small fix picks the windows of the line, see sub_verdicts()."""
+
+
 def cut_end(cues):
     """The end of the last cue of cues when its read was cut short, see Cut, else None."""
     return max(e for _, e, _ in cues) if isinstance(cues, Cut) else None
@@ -456,12 +463,13 @@ def sub_targets(j, d):
 
 
 def sub_groups(items):
-    """{ffmpeg audio index: (language, the cues of all its items, sorted)} of sub_verdicts() items. The items of one
-    audio track share its windows, picked from all their cues, and one hearing."""
+    """{ffmpeg audio index: (language, the cues that pick its windows, sorted)} of sub_verdicts() items. The items of one
+    audio track share its windows and one hearing. The cues of all its items pick them, but Forced cues only when no
+    other item shares the track."""
     out = {}
     for k, (lang, idx, cues) in items.items():
-        out.setdefault(idx, (lang, []))[1].extend(cues)
-    return {idx: (lang, sorted(cues)) for idx, (lang, cues) in out.items()}
+        out.setdefault(idx, (lang, []))[1].append(cues)
+    return {idx: (lang, sorted(c for cs in ([x for x in g if not isinstance(x, Forced)] or g) for c in cs)) for idx, (lang, g) in out.items()}
 
 
 def sub_verdicts(path, j, items, starts=None, line=True, deep=False, streams=None):
@@ -493,6 +501,7 @@ def sub_verdicts(path, j, items, starts=None, line=True, deep=False, streams=Non
     budget, spent = (min(config.SUB_TIMEOUT, left - config.LID_RESERVE) if left else config.SUB_TIMEOUT), [0.0]
     for idx, (lang, cues) in sub_groups(items).items():
         keys, heard, runs = [k for k, x in items.items() if x[1] == idx], [], []
+        lead = [k for k in keys if not isinstance(items[k][2], Forced)] or keys   # the items whose results steer the later hearings
         stop, plan = decide.STOPWORDS.get(lang, frozenset()), (starts or {}).get(idx)
 
         def listen(ws, secs=subsync.WINDOW, more=None, tag=None):   # one hearing, or why none
@@ -516,9 +525,9 @@ def sub_verdicts(path, j, items, starts=None, line=True, deep=False, streams=Non
                 listen(*p[:3])
                 res = check()
         for _ in range(5) if not (why or plan) else ():   # ext, drift, hint and ext leave a fifth for the middle window
-            ts = [r.get("timing") or {} for r in res.values()]
+            ts = [res[k].get("timing") or {} for k in lead]
             poor = {a for t in ts for a in t.get("few", ())}   # windows with too few cues whose first words matched
-            seen = max((r["windows"] for r in res.values()), key=len, default=[])   # the windows the check took
+            seen = max((res[k]["windows"] for k in lead), key=len, default=[])   # the windows the check took
             halves = {w["at"] < dur / 2 for w in seen if w["words"] >= subsync.MIN_WORDS and w["at"] not in poor}
             ext = sorted(a for a in poor - done if any(w["at"] == a and w.get("secs", subsync.WINDOW) < subsync.THIRD for w in heard))
             if ext:
@@ -570,7 +579,8 @@ def sub_verdicts(path, j, items, starts=None, line=True, deep=False, streams=Non
             if not step[0] or listen(*step):
                 break
             res = check()
-        small = [k for k, r in res.items() if line and not why and r["verdict"] == "match" and subsync.needs_line((r.get("timing") or {}).get("fix"), dur)]
+        small = sorted((k for k, r in res.items() if line and not why and r["verdict"] == "match" and subsync.needs_line((r.get("timing") or {}).get("fix"), dur)),
+                       key=lambda k: k not in lead)   # the windows follow the fix of a lead item first
         if small:   # a small or ratio fix: two more windows must sit on its line, see the docstring
             f0 = res[small[0]]["timing"]["fix"]
             taken = [float(fractions.Fraction(f0["rate"])) * w["at"] + f0["offset"] for w in heard]   # the windows heard so far, in cue time
@@ -622,9 +632,15 @@ def sub_hold(ts, known, lang):
 
 
 def sub_held(res, items, ts, known):
-    """res of sub_verdicts() with each mismatch that sub_hold() rules out turned into unknown, its why extended."""
+    """res of sub_verdicts() with each mismatch that sub_hold() rules out turned into unknown, its why extended. So is
+    the mismatch of a dense forced sidecar, an item with Forced cues. A real forced sidecar translates foreign speech.
+    Its words match the audio only where it holds English lines, and forced_sides() holds such a match by the share.
+    Elsewhere they do not match, and the word check cannot tell it from a wrong file. So a mismatch keeps its name, its
+    times and its forced flag, with no alert. sub_spoken() and sub_others() take only a mismatch, so they spend no read
+    and no hearing on it."""
     for k, r in res.items():
-        why = r["verdict"] == "mismatch" and sub_hold(ts, known, items[k][0])
+        why = r["verdict"] == "mismatch" and ("its name marks it forced, and a forced subtitle translates other speech, so only a match counts"
+                                              if isinstance(items[k][2], Forced) else sub_hold(ts, known, items[k][0]))
         if why:
             r.update(verdict="unknown", why=f'{r["why"]}, but {why}', held=True)
     return res
@@ -737,12 +753,118 @@ def side_code(s):
     return checks.langs()[0].get(base) or base
 
 
-def mkv_sidecars(path, d):
-    """{name: sidecar_subs() entry} of the .srt files beside a Matroska file that the check takes: in the language of a
-    main audio track and not forced. A program such as Bazarr writes its downloads there."""
+def dense_forced(s, dur):
+    """Whether the name of the sidecar s marks it forced and it holds POLICY["forced_flag_events"] cues a minute or more
+    of the video's dur seconds, the bound of a forced flag on a track, see decide.classify(). Many such sidecars hold
+    the whole dialogue, and a player shows them by themselves under audio in their language. So the word check takes
+    them, see forced_sides()."""
+    return proof.SIDECAR_FLAGS["forced"] in s["flags"] and dur > 0 and len(s["cues"]) * 60 / dur >= decide.POLICY["forced_flag_events"]
+
+
+def side_checked(s, dur):
+    """Whether the word check takes the sidecar s beside a video of dur seconds: a name that does not mark it forced,
+    or dense_forced()."""
+    return proof.SIDECAR_FLAGS["forced"] not in s["flags"] or dense_forced(s, dur)
+
+
+def item_cues(s, dur):
+    """The cues of the sidecar s in seconds, for the items of sub_verdicts(). Those of a dense forced sidecar beside a
+    video of dur seconds are Forced."""
+    return (Forced if dense_forced(s, dur) else list)((a / 1000, b / 1000, t) for a, b, t in s["cues"])
+
+
+def mkv_sidecars(path, d, dur):
+    """{name: sidecar_subs() entry} of the .srt files beside a Matroska file of dur seconds that the check takes: in the
+    language of a main audio track, and taken by side_checked(). A program such as Bazarr writes its downloads there."""
     audio = sub_audio(d["tracks"], d["edits"])
-    return {s["name"]: s for s in proof.sidecar_subs(path) if decide.lang_key(side_code(s)) in audio and proof.SIDECAR_FLAGS["forced"] not in s["flags"]
-            and spaced(side_code(s))}
+    return {s["name"]: s for s in proof.sidecar_subs(path) if decide.lang_key(side_code(s)) in audio and side_checked(s, dur) and spaced(side_code(s))}
+
+
+FORCED_SHARE = 0.9   # the share of the spoken lines of a full text track that a dense forced sidecar holds at least to
+                     # count as full, see forced_sides(). In the 2026-12 library study two real forced sidecars held 0.75
+                     # and 0.85, so the margin under 0.9 is 0.05. A full transcript can hold less. One held 0.66 and
+                     # keeps its forced name.
+FORCED_PAD = 2.0     # seconds each line of the track reaches past its start and end when spoken_share() looks for its words
+SPEAKER = re.compile(r"(?:^|(?<=[\s-]))[A-Z][A-Z .'\d]*:")   # a speaker label of a line, as "JOHN:" or "MAN 2:"
+
+
+def spoken_words(text):
+    """The content words of the spoken text of a cue, see subsync.words(): with no sound tags, no speaker labels and no
+    line of song lyrics."""
+    lines = [subsync.NOISE.sub(" ", x) for x in re.split(r"\n|\\N", text or "")]
+    return set(subsync.words(SPEAKER.sub(" ", " ".join(x for x in lines if not subsync.MUSIC.search(x)))))
+
+
+def spoken_share(track, side):
+    """The share of the spoken lines of track that side holds, or None when track holds none. track and side are
+    [(start, end, text)] in seconds on one clock. A spoken line holds two content words or more, see spoken_words().
+    side holds it when the cues of side that overlap it, widened by FORCED_PAD at each end, hold half of its words or
+    more."""
+    near = [(a, b, spoken_words(t)) for a, b, t in side]
+    n = hit = 0
+    for a, b, t in track:
+        w = spoken_words(t)
+        if len(w) < 2:
+            continue
+        n += 1
+        got = set().union(*(x for c, e, x in near if e >= a - FORCED_PAD and c <= b + FORCED_PAD))   # ponytail: n x m scan, 0.24 s CPU at 1,500 cues each, bisect the starts if a track of tens of thousands counts
+        hit += len(w & got) * 2 >= len(w)
+    return hit / n if n else None
+
+
+def forced_sides(path, j, d, results, items, sides, full=False):
+    """{name: why} of the dense forced sidecars of sides that hold the full dialogue (docs/design.md, "Forced
+    sidecars"). results {key: result} holds the verdicts of the word check, and changes in place. A real forced
+    sidecar can pass the bound of dense_forced() when foreign speech fills much of the video. So when the file holds a
+    full subtitle of its language, the sidecar must hold FORCED_SHARE of that subtitle's spoken lines or more, see
+    spoken_share(). A full subtitle is a SubRip, ASS, SSA or WebVTT track in a SUB_ROLES role, or a sidecar of sides
+    whose name does not mark it forced, at forced_flag_events cues a minute or more. The one with the most cues
+    counts. A track's cues come from items, sub_items(), else from a read with full as in subtitle_cues(). A track in
+    items counts whatever its codec, so a conversion counts the MP4 timed text it read, see convert.convert_subs().
+    Without full, a text track whose cues do not read and that has no frame count may be full, so with no other full
+    subtitle it counts. With full every track is read whole, so a track with no cue is empty. Each side moves by its
+    own fix first. Under that share, or when the track's cues do not read, the sidecar keeps its name and times. Its
+    match becomes unknown, and its fix goes. A sidecar whose words match the audio and that the share lets through is
+    full. "forced" in its result holds the share and the subtitle. Only a match counts, as sub_held() turns a mismatch
+    into unknown."""
+    dur, codecs, out, read = decide.duration(j), sub_codecs(j), {}, {}
+    moved = lambda cues, fix: [(subsync.moved(a * 1000, fix) / 1000, subsync.moved(b * 1000, fix) / 1000, x) for a, b, x in cues] if fix else list(cues)
+    for n, s in sides.items():
+        r = results.get(n)
+        fix = ((r or {}).get("timing") or {}).get("fix")
+        if not r or r["verdict"] != "match" or not dense_forced(s, dur):
+            continue
+        lang = decide.lang_key(side_code(s))
+        tracks = [t for t in d["tracks"] if t["kind"] == "s" and (t["pos"] in items or codecs.get(t["pos"]) in config.SUB_CODECS) and t["role"] in config.SUB_ROLES
+                  and decide.lang_key(t["lang"]) == lang]
+        for t in tracks:
+            if t["pos"] not in read:
+                read[t["pos"]] = items[t["pos"]][2] if t["pos"] in items else subtitle_cues(path, j, {t["pos"]}, full).get(t["pos"]) or []
+        plain = [m for m, o in sides.items() if proof.SIDECAR_FLAGS["forced"] not in o["flags"] and decide.lang_key(side_code(o)) == lang]
+        read.update({m: [(a / 1000, b / 1000, x) for a, b, x in sides[m]["cues"]] for m in plain})
+        count = {t["pos"]: len(read[t["pos"]]) if read[t["pos"]] and not isinstance(read[t["pos"]], Cut)
+                 else max(len(read[t["pos"]]), (t["events"] or 0) * dur / 60) for t in tracks}   # the read, else the frame count
+        count.update({m: len(read[m]) for m in plain})
+        blind = [t["pos"] for t in tracks if not (full or read[t["pos"]]) and t["events"] is None]   # no line read and no frame count, so it may be full
+        full_tracks = [p for p, c in count.items() if c * 60 / dur >= decide.POLICY["forced_flag_events"]] or blind
+        if full_tracks:
+            p = max(full_tracks, key=count.get)
+            mine = moved([(a / 1000, b / 1000, x) for a, b, x in s["cues"]], fix)
+            share = spoken_share(moved(read[p], ((results.get(p) or {}).get("timing") or {}).get("fix")), mine) if read[p] else None
+            r = results[n] = dict(r, forced={"track": p, "share": None if share is None else round(share, 3)})
+            if share is None or share < FORCED_SHARE:
+                kind = "sidecar" if p in plain else "text track"
+                but = f"the lines of {p}, a {'' if p in blind else 'full '}{kind} of its language, do not read" if share is None else \
+                    f"it holds {int(share * 100)}% of the spoken lines of {p}, a full {kind} of its language, under {FORCED_SHARE:.0%}"   # 89.8% says 89%
+                results[n] = dict(r, verdict="unknown", held=True,
+                                  why=f'{r["why"]}, but {but}, so it may be a forced subtitle and keeps its name and times',
+                                  **({"timing": dict(r["timing"], fix=None, why=f'{r["timing"]["why"]}, but it may be a forced subtitle, so the times stay')} if fix else {}))
+                continue
+            basis = f"it holds {int(share * 100)}% of the spoken lines of {p}"
+        else:
+            basis = "the file holds no full subtitle of its language"
+        out[n] = f'{len(s["cues"]) * 60 / dur:.1f} cues a minute, its words match the audio, and {basis}'
+    return out
 
 
 def sub_items(path, j, d, sides, full=False):
@@ -751,8 +873,7 @@ def sub_items(path, j, d, sides, full=False):
     targets, audio = sub_targets(j, d), sub_audio(d["tracks"], d["edits"])
     cues = subtitle_cues(path, j, set(targets), full) if targets else {}
     items = {p: (lang, idx, cues.get(p) or []) for p, (lang, idx) in targets.items()}
-    items.update({n: (side_code(s), audio[decide.lang_key(side_code(s))], [(a / 1000, b / 1000, t) for a, b, t in s["cues"]])
-                  for n, s in sides.items()})
+    items.update({n: (side_code(s), audio[decide.lang_key(side_code(s))], item_cues(s, decide.duration(j))) for n, s in sides.items()})
     return items
 
 
@@ -783,10 +904,11 @@ def sub_match(path, j, d, starts=None, sides=None, known=(), items=None, full=Fa
     return sub_judged(path, j, items, d["tracks"], known, starts, line, deep, streams)
 
 
-def ref_sidecars(path, d):
-    """{name: sidecar_subs() entry} of the .srt files beside a Matroska file that the word check leaves out and the
-    reference timing of --sub-time takes: not forced, and not in mkv_sidecars()."""
-    words = mkv_sidecars(path, d)
+def ref_sidecars(path, d, dur):
+    """{name: sidecar_subs() entry} of the .srt files beside a Matroska file of dur seconds that the word check leaves
+    out and the reference timing of --sub-time takes: not forced, and not in mkv_sidecars(). A forced sidecar here
+    gets no word check, so it never counts as full and stays as it is (docs/design.md, "Forced sidecars")."""
+    words = mkv_sidecars(path, d, dur)
     return {s["name"]: s for s in proof.sidecar_subs(path) if s["name"] not in words and proof.SIDECAR_FLAGS["forced"] not in s["flags"]}
 
 
@@ -1129,7 +1251,7 @@ def side_stats(path):
 # for a change of speed or wording, keeps every older result. tests/test_arr_media_guard.py checks each entry against
 # SUB_FINDINGS and the version.
 SUB_CHECKS = {
-    "subtitle_match": {"version": 4, "fixes": {2: ["off", "steps"]}},   # the word check of a subtitle in an audio
+    "subtitle_match": {"version": 5, "fixes": {2: ["off", "steps"]}},   # the word check of a subtitle in an audio
                                                        # language, and its fix. Version 2 reads a roll-up caption by its new
                                                        # line, and the deep analysis of 2.7.0 fitted a drift. Both can fix or
                                                        # clear times that version 1 left off or in steps. In version 3 the
@@ -1137,9 +1259,11 @@ SUB_CHECKS = {
                                                        # deep analysis, and block timing 5 rechecks those results. Alone,
                                                        # at an import or --sub-check, it fixes no more than version 2, so
                                                        # version 3 adds no entry. Version 4 words each window's offset as
-                                                       # late or early, and adds no entry.
-    "reference_timing": {"version": 2, "fixes": {}},   # a subtitle timed against one whose words matched. Version 2 words
-                                                       # each slice's offset as late or early, and adds no entry.
+                                                       # late or early, and adds no entry. Version 5 checks a dense forced
+                                                       # sidecar. It adds no entry, so no old file gets a recheck for it.
+    "reference_timing": {"version": 3, "fixes": {}},   # a subtitle timed against one whose words matched. Version 2 words
+                                                       # each slice's offset as late or early, and adds no entry. Version 3
+                                                       # takes a full forced sidecar as a reference, and adds no entry.
     "foreign_timing": {"version": 1, "fixes": {}},     # Foreign subtitle timing and Incorrect subtitle identification. A
                                                        # version 2 that fixes the subtitles 1 left off adds 2: ["off"].
     "garbled_repair": {"version": 5, "fixes": {2: None}},   # Version 2 repairs only UTF-8 text, takes out a garbled ASS,
@@ -1280,7 +1404,7 @@ def raw_srt(raw):
                 raise OSError(f"its text does not decode as {code}: {ex.reason}") from None
 
 
-def sidecar_fix(sides, sync, apply, app, source, ends=None, timed=None, video=None, taken=()):
+def sidecar_fix(sides, sync, apply, app, source, ends=None, timed=None, video=None, taken=(), unforce=None):
     """Act on the sidecars beside a Matroska file (docs/design.md, "Subtitle match"). A sidecar that does not match the
     audio gets a name no player reads beside the Matroska file video, <base>.<lang>.mismatch.srt.txt, see side_plan()
     and side_rename(). to names it, past the paths in taken, the names a dry run planned for tracks, and past the names
@@ -1299,8 +1423,10 @@ def sidecar_fix(sides, sync, apply, app, source, ends=None, timed=None, video=No
     A garbled sidecar, one that holds "garbled", gets the action repair when its verdict holds a repair, see
     side_repair(), else rename, see broken_side(). A repair takes the place of every other change but a move, as for a
     track, see process.subtitle_checks(). Its original is kept as for a rewrite. A repair that fails its proof renames
-    the sidecar instead."""
-    out, ends, timed, taken = [], ends or {}, timed or {}, list(taken)
+    the sidecar instead. A full forced sidecar, unforce {name: why} of forced_sides(), loses the forced tag of its name
+    after every other change, see side_unforce(). Its entry holds "unforce", and its action is unforce when it has no
+    other."""
+    out, ends, timed, taken, unforce = [], ends or {}, timed or {}, list(taken), unforce or {}
     for n, s in sorted(sides.items()):
         r, plan, times = sync.get(n) or {}, ends.get(n), timed.get(n)
         fix, move = (r.get("timing") or {}).get("fix"), r.get("verdict") == "mismatch"   # the word check holds its own mismatch of garbled text
@@ -1308,16 +1434,18 @@ def sidecar_fix(sides, sync, apply, app, source, ends=None, timed=None, video=No
         if g and not g["repair"]:
             out.append(broken_side(s, apply, app, source))
             continue
-        if not g and not move and not fix and not plan and not times:
+        if not g and not move and not fix and not plan and not times and n not in unforce:
             continue
-        e = {"name": n, "action": "repair" if g else "move" if move else "retime" if fix or times else "lengthen",
+        e = {"name": n, "action": "repair" if g else "move" if move else "retime" if fix or times else "lengthen" if plan else "unforce",
              "why": g["why"] if g else r["why"] if move else "; ".join(x for x in (fix and r["timing"]["why"], plan and flash_why(plan),
-                                                                                times and remux.blocks_moved(times, fix)) if x),
+                                                                                times and remux.blocks_moved(times, fix)) if x) or unforce[n],
              **({"garbled": {k: g[k] for k in ("codepage", "lang", "read", "cut", "cues")}} if g else {}), **({"later": True} if g and g.get("later") else {})}
         out.append(e)
         if (b := move and side_plan(s, video, taken)):   # its new name, else the move
             e["to"] = os.path.basename(b["sidecar"])
             taken.append(b["sidecar"])   # so the next sidecar of a dry run takes the next number, as in an apply
+        if e["action"] == "unforce":   # the rename below is its only change
+            continue
         if not g and not move and s["glued"] is not None:   # a rewrite keeps the time of the cue a player shows there
             e.update(result="left", left=f"AMG reads the subtitle at line {s['glued'] + 1} as part of the one before, so it would keep its old time")
             continue
@@ -1373,9 +1501,56 @@ def sidecar_fix(sides, sync, apply, app, source, ends=None, timed=None, video=No
             e.update(result="left", **left_of(ex))
         finally:
             remux.drop_tmp(tmp)
+    # The names the run frees, so a full forced sidecar may take one, in a dry run as in an apply
+    gone = {os.path.join(os.path.dirname(video or ""), e["name"]) for e in out if e["action"] in ("move", "rename") and e.get("result") in ("moved", "renamed", "dry run")}
+    for e in out:
+        if e["name"] in unforce and sides[e["name"]]["path"] not in gone:   # a garbled sidecar whose repair failed has its broken name
+            e["unforce"] = side_unforce(sides[e["name"]], video, taken, gone, apply, app, source, unforce[e["name"]])
+            if e["action"] == "unforce":
+                e.update({k: v for k, v in e["unforce"].items() if k in ("result", "left", "error")})
     if kept := next((e["kept"] for e in out if e.get("kept")), None):   # the first entry may be a rename or one left
         vault.prune_originals(vault.originals_root(kept))
     return out
+
+
+def plain_name(name, video):
+    """The sidecar name of the video with no forced tag, the other tags in their order: Film.en.forced.srt and
+    Film.forced.en.srt both give Film.en.srt."""
+    base = os.path.splitext(os.path.basename(video))[0]
+    return base + "".join(f".{x}" for x in name[len(base) + 1:-4].split(".") if x and x.lower() != "forced") + name[-4:]
+
+
+def side_unforce(s, video, taken, gone, apply, app, source, why):
+    """Rename the full forced sidecar s of forced_sides() to plain_name(), so no player shows it by itself. The bytes
+    stay, see side_rename(), so it needs no kept original. A file of other bytes there, or a path in taken, the names
+    the run planned, holds the name. A path in gone, a sidecar the run moves away, frees it. With the name held, the
+    sidecar gets the name no player reads that remux.broken_plan() gives with FORCED_END and the tags of the plain name,
+    as Film.en.forced.srt.txt.
+    It never removes a sidecar that holds other bytes. Returns {"to": the new name, "taken": the plain name when it was
+    held, "result": "renamed", "dry run" or "left", "left": why it stayed, "reused": the new name held the bytes}."""
+    name = plain_name(s["name"], video)
+    plain = os.path.join(os.path.dirname(video), name)
+    try:
+        with open(s["path"], "rb") as f:
+            data = f.read()
+    except OSError as ex:
+        return {"result": "left", **left_of(ex)}
+    b, out = {"sidecar": plain, "data": data, "video": video}, {}
+    if plain in taken or (plain not in gone and os.path.lexists(plain) and not remux.holds(plain, data)):
+        tags = name[len(os.path.splitext(os.path.basename(video))[0]) + 1:-4] or "und"   # the language and the other tags, as en or en.sdh
+        b, out["taken"] = {"lang": tags, "data": data, "numbers": range(1, 100), "video": video, "end": remux.FORCED_END}, name
+        if left := remux.broken_plan(video, {s["name"]: b}, taken):
+            return dict(out, result="left", left=left)
+    out["to"] = os.path.basename(b["sidecar"])
+    taken.append(b["sidecar"])
+    if not apply or not sub_fixes(source):
+        return dict(out, result="dry run") if not apply else dict(out, result="left", left="SUBTITLES is set to check")
+    try:
+        side_rename(s, b)
+    except (OSError, RuntimeError) as ex:
+        return dict(out, result="left", **left_of(ex))
+    logs.log(dict(app=app, source=source, path=s["path"], result="sidecar renamed", to=out["to"], why=why))
+    return dict(out, result="renamed", reused=b["reused"])
 
 
 def side_repair(s):
@@ -1462,8 +1637,11 @@ def side_rename(s, b):
         st = os.fstat(f.fileno())
         if f.read() != b["data"]:
             raise OSError("it changed since the check")
-    if os.path.lexists(b["sidecar"]) and not remux.holds(b["sidecar"], b["data"]) and (why := remux.broken_plan(b["video"], {s["name"]: b})):
-        raise OSError(why)   # a track of this run took the name, so the plan takes the next one
+    if os.path.lexists(b["sidecar"]) and not remux.holds(b["sidecar"], b["data"]):
+        if "lang" not in b:   # the name without the forced tag, see side_unforce(), has no next one
+            raise OSError(f"the name {os.path.basename(b['sidecar'])} is taken")
+        if why := remux.broken_plan(b["video"], {s["name"]: b}):
+            raise OSError(why)   # a track of this run took the name, so the plan takes the next one
     key = runner.file_key(st)
     b.update(reused=remux.holds(b["sidecar"], b["data"]), written=False)
     try:
@@ -1609,7 +1787,8 @@ def garbled_sidecars(path):
 
 def sub_findings(rec, sync, unmatched, starts=None, cut=()):
     """The findings of the subtitle match check, each a list of sentence codes and facts, see report.SUB_LINES: one
-    submatch finding for the tracks and sidecars that do not match the audio and the tracks whose text is garbled, and
+    submatch finding for the tracks and sidecars that do not match the audio, the full forced sidecars, see
+    side_unforce(), and the tracks whose text is garbled, and
     one subtiming finding for the tracks whose times are off and stay. unmatched holds the tracks, by their place
     before any remux, that stayed in the file and lost their flags instead. A line of a subtitle that the speech layout
     check found off, or whose times it could not fix, says layout. Such a subtitle whose verdict stays, see
@@ -1643,8 +1822,10 @@ def sub_findings(rec, sync, unmatched, starts=None, cut=()):
         elif e["action"] == "move":
             wrong.append({"code": "sidecar", "name": e["name"], "why": e["why"], "kept": e.get("kept"), "left": e.get("left"), **laid(e["name"]),
                           **({"to": e["to"], "renamed": e["result"] == "renamed"} if e.get("to") else {})})
-        elif e["result"] == "left":
+        elif e["result"] == "left" and e["action"] != "unforce":
             late.append({"code": "sidecar_left", "name": e["name"], "why": e["why"], "left": e["left"], "action": e["action"]})
+        if u := e.get("unforce"):   # a full forced sidecar, see side_unforce()
+            wrong.append({"code": "unforced", "name": e["name"], "renamed": u["result"] == "renamed", **{k: u[k] for k in ("to", "taken", "left") if u.get(k)}})
     # A track a remux that ran took out as unreadable has its own notice, so no line says it was left, see
     # subsync.LAYOUT_ACTION. After a dry run or a remux that did not run, the track is still in the file.
     wrong += [{"code": "layout", "track": k} for k, r in sorted(sync.items())

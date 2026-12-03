@@ -555,7 +555,7 @@ def languages(ctx):
             fcntl.flock(ctx.lock, fcntl.LOCK_UN)
         keep = ctx.subs_on and mkv and checks.lid_ready() and bool(any((t.get("properties") or {}).get("codec_id") in config.SUB_CODECS
                                                                        for t in j.get("tracks") or []) or subtitles.side_stats(path))
-        then = subtitles.sub_jobs(path, j, d, subtitles.mkv_sidecars(path, d)) if keep else None   # the subtitle check shares the loaded model
+        then = subtitles.sub_jobs(path, j, d, subtitles.mkv_sidecars(path, d, decide.duration(j))) if keep else None   # the subtitle check shares the loaded model
         try:
             got, rec["heard"] = checks.hear(path, j, d, ctx.original, only=doubt | ask, keep=keep, then=then)
         finally:
@@ -597,7 +597,7 @@ def subtitle_checks(ctx):
     rec, j, d, path, mkv, subs_on = ctx.rec, ctx.j, ctx.d, ctx.path, ctx.mkv, ctx.subs_on
     timing = ctx.depth in ("sub_time", "deep")   # the reference timing and the whole-file timing
     sync, unmatched, fixes, sides = {}, set(), {}, {}   # the subtitle match check, docs/design.md, "Subtitle match"
-    timed_by, others, items = {}, {}, {}   # the reference timing of --sub-time, its sidecars, and the word check's cues
+    timed_by, others, items, unforce = {}, {}, {}, {}   # the reference timing of --sub-time, its sidecars, the word check's cues, the full forced sidecars
     full = subs_on and ctx.depth != "import"   # --sub-check and --sub-time read a track the Cues do not index from the whole file
     unindexed = subtitles.cue_less(path, j) & set(subtitles.sub_codecs(j)) if mkv and subs_on and not full and subtitles.sub_codecs(j) else set()
     if unindexed:
@@ -611,7 +611,7 @@ def subtitle_checks(ctx):
     bad_sides = subtitles.garbled_sidecars(path) if mkv and full else {}
     gone_sides = {n for n, s in bad_sides.items() if not s["garbled"]["repair"]}
     if mkv and subs_on and checks.lid_ready():
-        sides = {n: s for n, s in subtitles.mkv_sidecars(path, d).items() if n not in gone_sides}
+        sides = {n: s for n, s in subtitles.mkv_sidecars(path, d, decide.duration(j)).items() if n not in gone_sides}
         if subtitles.sub_targets(j, d) or sides:
             items = subtitles.sub_items(path, j, d, sides, full) if decide.duration(j) >= config.SUB_MIN_SECONDS else {}   # read under the file lock
             if ctx.shared:   # a hearing waits for a turn at the host's model, so it runs without the file lock, as above
@@ -620,6 +620,10 @@ def subtitle_checks(ctx):
             sync = subtitles.sub_match(path, j, d, {r["audio"]: r["starts"] for r in before.values() if r.get("starts")} or None, sides, ctx.known,
                                        items, full, line=not timing, deep=ctx.mode == "import" and config.CFG.subtitles == "deep",
                                        streams=(ctx.hp or {}).get("streams"))
+            # A dense forced sidecar that may be a forced subtitle keeps its name and times, and one that holds the full
+            # dialogue loses the forced tag of its name, see subtitles.forced_sides(). Its share is judged before the
+            # whole-file timing, so a held one gets no moves.
+            unforce = subtitles.forced_sides(path, j, d, sync, items, sides, full)
             if timing and sync:   # the whole-file timing of each track that matched, see subtitles.sub_whole()
                 # The planner: the timing proposes the moves. Whether the times post is the timing judge's, after the
                 # write, see judge.outcomes().
@@ -635,7 +639,7 @@ def subtitle_checks(ctx):
     deadline = time.monotonic() + left - config.SUB_RESERVE if left else None
     stop = runner.deep_waits if ctx.yields else (lambda: time.monotonic() > deadline) if deadline is not None else None
     if mkv and subs_on:   # the reference timing
-        others = {n: s for n, s in subtitles.ref_sidecars(path, d).items() if n not in gone_sides}
+        others = {n: s for n, s in subtitles.ref_sidecars(path, d, decide.duration(j)).items() if n not in gone_sides}
         timed_by, refs = subtitles.sub_reference(path, j, d, sync, items or {}, others, full=full, stop=stop, report=timing, whole=rec.get("whole"))
         if full and checks.lid_ready():   # the speech layout of the subtitles no word check reads and no reference fits
             if ctx.shared:   # the read of the whole audio track takes minutes for a film, so it runs without the file lock
@@ -781,7 +785,7 @@ def subtitle_checks(ctx):
     ctx.cut = {t["pos"] for t in d["tracks"] if t["sel"] in off} | {p for h in ctx.held or () for p in h.get("flags") or ()}
     ctx.d, ctx.sync, ctx.timed_by, ctx.sides, ctx.others, ctx.unmatched, ctx.stay = d, sync, timed_by, sides, others, unmatched, stay
     ctx.fixes, ctx.remove, ctx.ends, ctx.flashy, ctx.moves, ctx.side_moves, ctx.recode = fixes, remove, ends, flashy, moves, side_moves, recode
-    ctx.strip, ctx.later, ctx.bad_sides, ctx.covers, ctx.kept = strip, later | side_later, bad_sides, covers, kept
+    ctx.strip, ctx.later, ctx.bad_sides, ctx.covers, ctx.kept, ctx.unforce = strip, later | side_later, bad_sides, covers, kept, unforce
     ctx.starts = {k: sorted(c[0] for c in x[2]) for k, x in items.items()}   # the cue starts the timing judge counts, see judge.outcomes()
 
 
@@ -925,7 +929,7 @@ def act(ctx):
     ctx.sync_all = {**ctx.sync, **ctx.timed_by}
     ctx.sides, ctx.side_ends = sides, {n: v for n, v in ctx.flashy.items() if n in sides}   # at SUBTITLES check, sidecar_fix() only reports
     ctx.acts = [n for n in sides if (ctx.sync_all.get(n) or {}).get("verdict") == "mismatch" or ((ctx.sync_all.get(n) or {}).get("timing") or {}).get("fix")
-                or n in ctx.side_ends or n in ctx.side_moves or n in ctx.bad_sides]
+                or n in ctx.side_ends or n in ctx.side_moves or n in ctx.bad_sides or n in ctx.unforce]
     ctx.wrote = writes(ctx)
     if ctx.shared and ctx.apply and (certain or vcertain or (ctx.mkv and (d["edits"] or ctx.acts or ctx.subplan or ctx.head))):
         ctx.shared.exclusive(ctx.st)
@@ -968,7 +972,7 @@ def writes(ctx):
     act() builds it before the write, so the apply of a queued plan compares it first, see gate.compare()."""
     sub, sync = ctx.subplan or {}, ctx.sync_all
     sides = {n: [(sync.get(n) or {}).get("verdict"), ((sync.get(n) or {}).get("timing") or {}).get("fix"), ctx.side_ends.get(n), ctx.side_moves.get(n),
-                 ((ctx.sides.get(n) or {}).get("garbled") or {}).get("repair")] for n in ctx.acts}
+                 ((ctx.sides.get(n) or {}).get("garbled") or {}).get("repair"), n in ctx.unforce] for n in ctx.acts}
     subs = {k: v for k, v in dict(fixed=sorted(ctx.fixes), ended=sorted(ctx.ends), remove=ctx.remove, timed=sorted(set(ctx.moves) - set(ctx.kept)),
                                   recoded=sorted(ctx.recode), stripped=sorted(ctx.strip), covers=sorted(e["place"] for e in ctx.covers.values()),
                                   sidecars=sorted(ctx.acts)).items() if v}
@@ -1178,7 +1182,8 @@ def unedited(new, old, edits):
 def sub_outcome(rec):
     """(outcome, result) of a run whose subtitle step changed a file and no flag, or None when it changed none. The
     outcome is subtitles_remuxed after a remux, else sidecars_changed. The result names what happened to each track and
-    sidecar, as "subtitles remuxed: s2 retimed, s1 lines moved, s3 repaired, Film.en.srt retimed". A remux that moved
+    sidecar, as "subtitles remuxed: s2 retimed, s1 lines moved, s3 repaired, Film.en.srt retimed", and a full forced
+    sidecar as "Film.en.forced.srt renamed to Film.en.srt", see subtitles.side_unforce(). A remux that moved
     only a cover picture says "remuxed". A partial shift of the speech layout adds how many lines kept their times, see
     subsync.shifted()."""
     rm = rec.get("subremux") or {}
@@ -1190,7 +1195,8 @@ def sub_outcome(rec):
     left = lambda p: f', {n} lines kept their times' if (n := kept(p).get("kept")) else ""
     what = [f"{p} {x}" + (left(p) if k == "fixed" else "") for k, x in did for p in rm.get(k) or []] + \
         [f'{e["name"]} {e["result"]}' + (left(e["name"]) if e["result"] == "retimed" else "") for e in rec.get("sidecars") or []
-         if e.get("result") in ("retimed", "moved", "renamed", "repaired")]
+         if e.get("result") in ("retimed", "moved", "renamed", "repaired") and e["action"] != "unforce"] + \
+        [f'{e["name"]} renamed to {e["unforce"]["to"]}' for e in rec.get("sidecars") or [] if (e.get("unforce") or {}).get("result") == "renamed"]
     head = "subtitles remuxed" if any(rm.get(k) for k, _ in did if k not in ("moved", "copies")) or not rm.get("covers") else "remuxed"
     code, head = ("subtitles_remuxed", head) if rm.get("done") else ("sidecars_changed", "sidecars changed")
     return (code, f"{head}: " + ", ".join(what)) if what else None
@@ -1202,7 +1208,7 @@ def quiet_result(rec, apply, source):
     subtitles.sub_fixes(). An applied header repair gives its own result, as "header repaired". sub_outcome() names an
     applied subtitle remux and a sidecar change first."""
     if not apply:
-        side = subtitles.sub_fixes(source) and any(e.get("result") == "dry run" for e in rec.get("sidecars") or [])
+        side = subtitles.sub_fixes(source) and any("dry run" in (e.get("result"), (e.get("unforce") or {}).get("result")) for e in rec.get("sidecars") or [])
         return "dry run" if wrote(rec) or side else None
     hr = rec.get("header_repair") or {}
     return hr["result"] if hr.get("code") in config.REPAIRED else None
@@ -1220,7 +1226,7 @@ def after_edit(ctx):
         planned = [os.path.join(os.path.dirname(ctx.path), n) for n in ((rec.get("subremux") or {}).get("saved") or {}).values()]   # a dry run's, once
         rec["sidecars"] = gate.allow(ctx, "sidecars", lambda: subtitles.sidecar_fix(
             {n: ctx.sides[n] for n in ctx.acts}, ctx.sync_all, ctx.apply, ctx.app, ctx.source, ctx.side_ends,
-            **({"timed": ctx.side_moves} if ctx.side_moves else {}), video=ctx.path, taken=planned), subtitles=ctx.wrote["subtitles"])
+            **({"timed": ctx.side_moves} if ctx.side_moves else {}), video=ctx.path, taken=planned, unforce=ctx.unforce), subtitles=ctx.wrote["subtitles"])
     if rec["outcome"] == "no_change" and (named := sub_outcome(rec)):   # the subtitle step was the change, so the outcome names it
         rec.update(outcome=named[0], result=named[1])
     elif rec["outcome"] == "no_change" and (said := quiet_result(rec, ctx.apply, ctx.source)):   # the outcome stays, so every count stays
@@ -1250,7 +1256,8 @@ def after_edit(ctx):
     if ctx.mkv and ctx.subs_on and checks.lid_ready():   # a backfill with --sub-check skips the file while it stays as it is and needs nothing more
         planned = ctx.fixes or ctx.remove or ctx.ends or ctx.moves or ctx.recode or ctx.strip
         done = ctx.apply and rec["outcome"] in ("edited", "no_change", "subtitles_remuxed", "sidecars_changed") and (rec.get("subremux") or {}).get("done", not planned) \
-            and all(e["result"] in ("moved", "retimed", "renamed", "repaired") for e in rec.get("sidecars") or [])
+            and all(e["result"] in ("moved", "retimed", "renamed", "repaired") and (e.get("unforce") or {}).get("result", "renamed") == "renamed"
+                    for e in rec.get("sidecars") or [])
         # A repaired track whose times or words this run left out stays pending, so the next run judges its readable text.
         # So does a track whose whole-file hearing stopped part way, see subtitles.sub_whole(). Nothing queues a new
         # run, so a later --sub-time or deep analysis times it.

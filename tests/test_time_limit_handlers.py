@@ -114,8 +114,9 @@ TABLE = [   # (file, function, kind)
     ("convert.py", "convert.ready", "reraise"),
     ("convert.py", "hide_extras", "reraise"),
     ("ff.py", "Av.__exit__", "take"),   # gives back what PyAV's own __exit__ gives, which closes and returns None
+    ("ff.py", "aside", "reraise"),
+    ("ff.py", "aside.call", "take"),   # keeps the exception of the thread, and aside() raises it in the caller's thread
     ("health.py", "write", "reraise"),
-    ("lid.py", "speech", "reraise"),
     ("process.py", "content_checks", "catch"),
     ("process.py", "quick_check", "catch"),
     ("proof.py", "prove", "reraise"),

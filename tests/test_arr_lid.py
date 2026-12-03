@@ -433,6 +433,14 @@ def test_a_run_takes_the_model_lock_of_its_turn(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
 
 
+def test_the_lines_of_a_refused_stop_ride_in_the_answer(monkeypatch, capsys):
+    """A run by path has no log, so main() puts the lines of ff.refused() in its JSON answer, see lid.SAID."""
+    monkeypatch.setattr(arr_lid, "SAID", ["a line"])
+    monkeypatch.setattr(arr_lid, "speech", lambda *a, **k: {"spans": []})
+    assert arr_lid.main(["f.mkv", "0", "600", "--speech"]) == 0
+    assert json.loads(capsys.readouterr().out.strip())["refused"] == ["a line"]
+
+
 def test_the_speech_read_yields_between_its_chunks(tmp_path, monkeypatch, capsys):
     """--speech passes the gate and the queue to speech(), and checks.lid_speech() passes them to lid.py. speech()
     asks waits() after each chunk, stops ffmpeg, and caches nothing."""

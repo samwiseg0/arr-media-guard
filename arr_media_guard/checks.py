@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 samwiseg0
 """The checks of one file: the probes, the header check, broken audio, corrupt video and the spoken language."""
-import bisect, collections, contextlib, fcntl, json, os, re, select, signal, subprocess, threading, time
+import bisect, collections, contextlib, fcntl, json, os, re, select, subprocess, threading, time
 
 from . import config, content, decide, ff, matroska, mp4, proof, store, subsync, subtitles, ts
 
@@ -278,8 +278,10 @@ def packet_read(path, index):
             rc = ffprobe_packets(path, timeout, add)
         except OSError as ex:
             return {"error": f"ffprobe did not run: {type(ex).__name__}"}
+        except subprocess.TimeoutExpired:
+            return {"error": f"ffprobe stopped after {timeout:.0f} s"}
         if rc != 0:
-            return {"error": f"ffprobe exited {rc}" + (f", killed after {timeout:.0f} s" if rc == -signal.SIGKILL else "")}
+            return {"error": f"ffprobe exited {rc}"}
     try:   # an MPEG-TS file may start at any PTS
         zero = float(info["format"]["start_time"])
     except (KeyError, TypeError, ValueError):
@@ -292,13 +294,12 @@ def packet_read(path, index):
 
 def ffprobe_packets(path, timeout, add):
     """ffprobe's exit code after it read every packet of path, with add(stream index, time, duration) of each in
-    seconds. The read of a format with no reader of AMG, see packet_read(). Raises OSError when ffprobe does not start."""
+    seconds. The read of a format with no reader of AMG, see packet_read(). Raises OSError when ffprobe does not start,
+    and TimeoutExpired after timeout seconds, see ff.Pipe."""
     p = ff.popen("checks.ffprobe_packets", ["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0", path],
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
-    timer, rc = threading.Timer(timeout, p.kill), None
-    timer.start()
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        for line in p.stdout:
+        for line in ff.Pipe(p, timeout).lines():
             f = line.split(",", 3)
             try:
                 i, pts = int(f[0]), float(f[1])
@@ -306,15 +307,12 @@ def ffprobe_packets(path, timeout, add):
             except (ValueError, IndexError):
                 continue
             add(i, pts, dur)
-        rc = p.wait()
-    finally:   # the job's time limit may end the loop: ffprobe must not run on
-        timer.cancel()
-        if p.poll() is None:
-            p.kill()
-            p.wait()
+        p.wait()
+    finally:   # the time limit, a stop or the job's time limit may end the loop: ffprobe must not run on
         p.stdout.close()
-    ff.check_stop()   # a stop killed ffprobe, so rc counts for nothing
-    return rc
+        ff.stop(p)
+    ff.check_stop()   # a stop killed ffprobe, so its exit code counts for nothing
+    return p.returncode
 
 
 def audio_more(path, j, index, samples, certain, doubts, span):
@@ -1014,13 +1012,14 @@ def whole_check(path, stop=lambda: None):
     file with PCM audio the read pass runs to its end, because it confirms the zero runs. It stops at WHOLE_MIN seconds
     or the time WHOLE_RATE needs, whichever is longer, and a stopped pass gives nothing. Its stderr goes through a pipe
     to copy_lines(). stop() runs as often as zero_scan() and watch() ask, and may raise, see zero_scan(). No ffmpeg
-    outlives the check. The zeros field holds the runs in bytes, in "at" as shares of the size, and in "count" the runs
-    that count. fault is zero-filled for a certain verdict. audio holds the audio doubt of decide.whole_verdict(), when
-    an audio decoder printed a line. A doubt that does not post gets one sample of each audio track then, see
-    audio_samples() and decide.audio_sampled(). A byte of the read pass that starts the file's zero_pad()
-    moves from pos to padding, because no player reads it. when holds the play_times() of the other bytes, and in the
-    zeros field those of the first byte of each run. When the pass printed a line, tail holds the count of bytes past
-    the Segment end, and tail_errors says whether they make ffmpeg read the last element again, see tail_errors().
+    outlives the check, unless the system refuses its stop, see ff.stop(). The zeros field holds the runs in bytes, in
+    "at" as shares of the size, and in "count" the runs that count. fault is zero-filled for a certain verdict. audio
+    holds the audio doubt of decide.whole_verdict(), when an audio decoder printed a line. A doubt that does not post
+    gets one sample of each audio track then, see audio_samples() and decide.audio_sampled(). A byte of the read pass
+    that starts the file's zero_pad() moves from pos to padding, because no player reads it. when holds the play_times()
+    of the other bytes, and in the zeros field those of the first byte of each run. When the pass printed a line, tail
+    holds the count of bytes past the Segment end, and tail_errors says whether they make ffmpeg read the last element
+    again, see tail_errors().
 
     The read pass leaves out each stream of truehd_cores() that has no sample rate when ffmpeg opens the file. The
     null muxer cannot write a header with such a stream. The pass then printed one error and read nothing. A PID with no
@@ -1036,17 +1035,21 @@ def whole_check(path, stop=lambda: None):
     got = {"kept": [], "lines": 0, "noise": 0}
     reader = threading.Thread(target=copy_lines, args=(p.stderr, got), daemon=True)
     reader.start()
+    end = lambda: (reader.join(10), p.stderr.close())   # after ffmpeg ends, see ff.stop()
     try:
         runs, read = zero_scan(path, stop)
         zeros = {"runs": runs, "at": [[round(a / size, 4), round(e / size, 4)] for a, e in runs], "read": read, "took": took(t0)}
         if runs:
             zeros["when"] = play_times(path, [a for a, _ in runs])
         if len(runs) >= 2 and not pcm:
-            p.kill(); p.wait()
+            ff.stop(p, end)
             read_pass, out = {"skipped": "the zero scan was certain"}, None
         else:
             stopped = watch(p, lambda: stop() or config.DEADLINE.check() or (f"ran over {bound:.0f} s" if time.monotonic() - t0 > bound else None))
-            p.wait(); reader.join()
+            if stopped:
+                ff.stop(p, end)
+            else:   # ffmpeg exited
+                p.wait(); reader.join()
             out = None if stopped else dict(decide.parse_copy("\n".join(got["kept"]), p.returncode, size), **{k: v for k, v in got.items() if k != "kept"})
             if out and out["pos"]:
                 if (pad := zero_pad(path)) in out["pos"]:
@@ -1056,11 +1059,8 @@ def whole_check(path, stop=lambda: None):
             if out and out["lines"] and (short := segment_short(path) or 0) < 0:   # bytes past the Segment end, see decide.whole_verdict()
                 out.update(tail=-short, tail_errors=tail_errors(path))
             read_pass = dict(out or {"skipped": stopped}, took=took(t0), code=p.returncode)
-    finally:
-        if p.poll() is None:   # a stop or an error: no ffmpeg outlives the check
-            p.kill(); p.wait()
-        reader.join(10)
-        p.stderr.close()
+    finally:   # a stop or an error: no ffmpeg outlives the check, or the system refused its stop, see ff.stop()
+        ff.stop(p, end)
     ff.check_stop()   # a stop killed the read pass, so it found nothing
     certain, zero, more, zeros["count"], sound = decide.whole_verdict(runs, size, out, pcm, zeros.get("when"))
     if sound and not sound["posts"]:   # the read pass decoded only the first frames of each audio track
@@ -1180,12 +1180,14 @@ REAP = threading.Lock()   # window() reaps its ffmpeg under it, see there
 
 def watch(p, why):
     """Wait for the process p to exit, and return None. why() runs every WINDOW_POLL seconds and returns a reason to
-    stop p, or None. A reason kills p, and watch() returns it. A pidfd says when p exits, before it is reaped."""
+    stop p, or None. watch() returns a reason at once, and the caller stops p, see ff.stop(). A recorded stop raises,
+    see ff.check_stop(), so the wait ends also when the system refused the kill of ff.on_stop(). A pidfd says when p
+    exits, before it is reaped."""
     exited = os.pidfd_open(p.pid)
     try:
         while not select.select([exited], [], [], config.WINDOW_POLL)[0]:
+            ff.check_stop()
             if stopped := why():
-                p.kill()
                 return stopped
     finally:
         os.close(exited)
@@ -1244,10 +1246,10 @@ def window(path, start, secs, stream=None):
                             f"read over {decide.VIDEO_MAX_READ >> 20} MiB" if rchar(p.pid) > decide.VIDEO_MAX_READ else None)
             # ponytail: the samples and probes of other workers reap without REAP. One reaped in these microseconds adds its reads.
             with REAP:
-                b0 = rchar(); p.wait(); read = rchar() - b0
-        finally:
-            if p.poll() is None:   # the job's time limit or an interrupt: no decoder outlives the check
-                p.kill(); p.wait()
+                b0, gone = rchar(), rchar(p.pid)
+                read = rchar() - b0 if ff.stop(p) else gone   # a decoder that refused its stop reads on, see ff.stop()
+        finally:   # the job's time limit or an interrupt: no decoder outlives the check, see ff.stop()
+            ff.stop(p)
         ff.check_stop()   # a stop killed the decoder, so the window read nothing
         return dict(decide.parse_window(err.read(), 1 if stopped else p.returncode), at=round(start), stopped=stopped,
                     took=round(time.monotonic() - t0, 2), read=read, **({} if stream is None else {"via": "pyav"}))
@@ -1540,7 +1542,7 @@ def lid_speech(path, index, j, timeout, yield_to=None):
 
 
 def lid_cli(path, index, j, expect, timeout, fresh, keep=False, words=None, then=None, yield_to=None, speech=False, burn=(), slot=0, langs=None):
-    """The lid.py process of lid_run() or lid_speech(), killed with its process group after timeout seconds. burn holds
+    """The lid.py process of lid_run() or lid_speech(), stopped with its process group after timeout seconds. burn holds
     the flags of a burnin.py run instead, the burned-in subtitle check, which runs in the same venv, see
     process.burn_run(). slot is the turn at the model that lid_run() holds, see lid_turn()."""
     argv = [os.path.join(config.CFG.lid_dir, "venv", "bin", "python"), os.path.join(os.path.dirname(__file__), "burnin.py" if burn else "lid.py"),
@@ -1566,20 +1568,26 @@ def lid_cli(path, index, j, expect, timeout, fresh, keep=False, words=None, then
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
     except OSError as ex:
         return {"why": f"{type(ex).__name__}: {ex}"}
+
+    def answer():   # in a thread, see ff.aside(). The pipe closes after, so a helper that prints after a timeout never blocks.
+        try:
+            return p.communicate(timeout=timeout)[0]
+        finally:
+            p.stdout.close()
     try:
-        got = json.loads(p.communicate(timeout=timeout)[0].strip().splitlines()[-1])
-        return got if isinstance(got, dict) else {"why": "lid.py printed no JSON object"}
+        got = json.loads(ff.aside(answer, lambda t: ff.stop(p), timeout, argv).strip().splitlines()[-1])
+        if not isinstance(got, dict):
+            return {"why": "lid.py printed no JSON object"}
+        for line in got.pop("refused", ()):   # the stops the system refused in the helper, which has no log of its own
+            ff.SAY(line)
+        return got
     except subprocess.TimeoutExpired:
         return {"why": f"no answer in {timeout:.0f} seconds"}
     except (ValueError, IndexError) as ex:
         return {"why": f"{type(ex).__name__}: {ex}"}
     finally:
-        if p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.wait()
+        if p.poll() is None:   # its process group, or the system refused its stop, see ff.stop()
+            ff.stop(p)
         ff.check_stop()   # a stop killed the helper, so its answer counts for nothing
 
 

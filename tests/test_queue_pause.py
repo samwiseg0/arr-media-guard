@@ -179,10 +179,12 @@ def test_wait_prints_the_count_again_each_time_it_changes(env, monkeypatch, caps
     assert next(looks, None) is None   # the wait ends at the look that counts 0
 
 
-def test_ctrl_c_ends_the_wait_by_sigint_with_no_traceback(env, monkeypatch, settings, capsys, procs):
+@pytest.mark.parametrize("refused", [False, True])
+def test_ctrl_c_ends_the_wait_by_sigint_with_no_traceback(env, monkeypatch, settings, capsys, procs, refused):
     """Ctrl+C during --wait raises KeyboardInterrupt in its sleep. The wait only looks, so it sets SIGINT to its default
     and sends it to itself, with no traceback, and the pause stays. A fake kill records the signal and returns, as a
-    blocked SIGINT would, so the wait then exits 130. Every other kill goes through."""
+    blocked SIGINT would, or raises PermissionError, as a refused one does. The wait then exits 130. Every other kill
+    goes through."""
     settings(hook_workers=2, background_workers=2)
     claim_by(background_job("/m/a.mkv"), procs().pid)
     kills, handlers, kill = [], [], os.kill
@@ -193,6 +195,8 @@ def test_ctrl_c_ends_the_wait_by_sigint_with_no_traceback(env, monkeypatch, sett
     def fake_kill(pid, sig):
         if (pid, sig) == (os.getpid(), signal.SIGINT):
             kills.append(handlers[-1])
+            if refused:
+                raise PermissionError(13, "Permission denied")
         else:
             kill(pid, sig)
     monkeypatch.setattr(hook.time, "sleep", ctrl_c)

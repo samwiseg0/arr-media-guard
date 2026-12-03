@@ -30,7 +30,7 @@ It sends SIGTERM to the worker and waits for it, so a flag edit is never cut. Se
 """
 import base64, concurrent.futures, contextlib, datetime, hmac, http.server, json, os, secrets, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
 
-from . import apps, cli, config, decide, logs, runner, store, vault
+from . import apps, cli, config, decide, ff, logs, runner, store, vault
 
 PORT = 8484            # the listener's port in the container. Docker maps it to any host port.
 MAX_BODY = 1 << 20     # bytes a Webhook body may hold. An import body holds a few kilobytes.
@@ -480,8 +480,8 @@ def main(argv):
     server.server_close()
     REFUSALS.flush(now=float("inf"))   # the count since the last summary line
     for p in kids:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, signal.SIGTERM)
+        if not ff.kill(p.pid, signal.SIGTERM):   # the child then ends on its own, and this process still waits for it
+            ff.refused(p.pid)
     for p in kids:   # the worker ends its flag edit or re-grab first, see runner.no_stop()
         p.wait()
     print("arr-media-guard: stopped", flush=True)

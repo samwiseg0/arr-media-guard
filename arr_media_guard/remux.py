@@ -295,8 +295,8 @@ def trim_inputs(path, j, hp, folder):
     than the plan stops the remux."""
     trim, remove, tracks = hp.get("trim") or [], hp.get("remove") or [], {t.get("id"): t for t in j.get("tracks") or []}
     out = {i: os.path.join(folder, f"{i}.srt") for i in trim + remove}
-    r = subprocess.run(["ionice", "-c3", "nice", "-n", "19", "mkvextract", path, "tracks", *[f"{i}:{f}" for i, f in out.items()]],
-                       capture_output=True, text=True, errors="replace")
+    r = ff.run(None, ["ionice", "-c3", "nice", "-n", "19", "mkvextract", path, "tracks", *[f"{i}:{f}" for i, f in out.items()]],
+               capture_output=True, text=True, errors="replace", write=True)
     if r.returncode:   # 1 is a warning, and a trim never builds on one
         raise RuntimeError(f"mkvextract exited {r.returncode}: {config.mask((r.stdout + r.stderr).strip())[-300:]}")
     files, counts, removed = {}, {}, {}
@@ -328,12 +328,12 @@ def uid_files(own, j, folder):
         out[i] = f
         if f.endswith(".srt"):
             out[i] = os.path.join(folder, f"{i}.srt.mkv")
-            r = subprocess.run(["ionice", "-c3", "nice", "-n", "19", "mkvmerge", "-q", *KEEP_PACKETS, "-o", out[i], "--sub-charset", "0:UTF-8", f],
-                               capture_output=True, text=True, errors="replace")
+            r = ff.run(None, ["ionice", "-c3", "nice", "-n", "19", "mkvmerge", "-q", *KEEP_PACKETS, "-o", out[i], "--sub-charset", "0:UTF-8", f],
+                       capture_output=True, text=True, errors="replace", write=True)
             if r.returncode:   # 1 is a warning
                 raise RuntimeError(f"mkvmerge exited {r.returncode}: {config.mask((r.stdout + r.stderr).strip())[-300:]}")
-        e = subprocess.run(["mkvpropedit", out[i], "--edit", "track:1", "--set", f"track-uid={props[i]['uid']}"], capture_output=True, text=True,
-                           errors="replace") if props[i].get("uid") else None
+        e = ff.run(None, ["mkvpropedit", out[i], "--edit", "track:1", "--set", f"track-uid={props[i]['uid']}"], capture_output=True, text=True,
+                   errors="replace", write=True) if props[i].get("uid") else None
         if e and e.returncode not in (0, 1):   # a signal gives a negative code
             raise RuntimeError(f"mkvpropedit exited {e.returncode}: {config.mask((e.stdout + e.stderr).strip())[-300:]}")
     return out
@@ -503,7 +503,7 @@ def plan_fault(tmp, plans):
     have = dict(enumerate(((t.get("properties") or {}).get("default_duration") for t in checks.mkvmerge(tmp).get("tracks") or []), 1))
     edits = [a for n, (dd, _) in plans.items() if have.get(n) != dd
              for a in ("--edit", f"track:{n}", *(("--set", f"default-duration={dd}") if dd else ("--delete", "default-duration")))]
-    e = subprocess.run(["mkvpropedit", tmp, *edits], capture_output=True, text=True, errors="replace") if edits else None
+    e = ff.run(None, ["mkvpropedit", tmp, *edits], capture_output=True, text=True, errors="replace", write=True) if edits else None
     if e and e.returncode not in (0, 1):   # a signal gives a negative code
         return f"mkvpropedit exited {e.returncode}: {config.mask((e.stdout + e.stderr).strip())[-300:]}"
     r = matroska.frames(tmp)
@@ -908,7 +908,8 @@ def repack(path, j, st, apply, hp, edits=()):
             own = uid_files(own, j, folder)
         copied = [i for i in ids if i not in own and tracks[i].get("type") == "subtitles"]   # input 1, see above
         times, plans = ([], {}) if relace else planned_args(path, j, ids, folder)   # a lace keeps the time of its first frame only
-        r = subprocess.run(merge_argv(path, j, tmp, ids, copied, own, edits, lace=bool(relace), head=times), capture_output=True, text=True, errors="replace")
+        r = ff.run(None, merge_argv(path, j, tmp, ids, copied, own, edits, lace=bool(relace), head=times), capture_output=True, text=True,
+                   errors="replace", write=True)
         text = (r.stdout + r.stderr).strip()
         info["warnings"] = config.mask(text)[-500:] or None
         if (r.returncode or text) and not (r.returncode == 1 and resynced(text, hp)):
@@ -1372,8 +1373,8 @@ def ended_track(path, j, tid, plan, folder, text=None):
             raw = os.path.join(folder, f"{tid}.packets.mkv")
             srt_track(path, j, tid, plan, raw)
         elif not isinstance(text, str):
-            r = subprocess.run(["ionice", "-c3", "nice", "-n", "19", "mkvextract", path, "tracks", f"{tid}:{raw}"], capture_output=True, text=True,
-                               errors="replace")
+            r = ff.run(None, ["ionice", "-c3", "nice", "-n", "19", "mkvextract", path, "tracks", f"{tid}:{raw}"], capture_output=True, text=True,
+                       errors="replace", write=True)
             if r.returncode:   # 1 is a warning, and a fix never builds on one
                 raise RuntimeError(f"mkvextract exited {r.returncode}: {config.mask((r.stdout + r.stderr).strip())[-300:]}")
             with open(raw, encoding="utf-8", newline="") as f:
@@ -1381,8 +1382,8 @@ def ended_track(path, j, tid, plan, folder, text=None):
         if isinstance(text, str):
             with open(raw, "w", encoding="utf-8", newline="") as f:
                 f.write(text)
-        r = subprocess.run(["ionice", "-c3", "nice", "-n", "19", "mkvmerge", "-q", *KEEP_PACKETS, "-o", out, "--sub-charset", "0:UTF-8", "--language",
-                            f"0:{p.get('language_ietf') or p.get('language') or 'und'}", raw], capture_output=True, text=True, errors="replace")
+        r = ff.run(None, ["ionice", "-c3", "nice", "-n", "19", "mkvmerge", "-q", *KEEP_PACKETS, "-o", out, "--sub-charset", "0:UTF-8", "--language",
+                          f"0:{p.get('language_ietf') or p.get('language') or 'und'}", raw], capture_output=True, text=True, errors="replace", write=True)
         if r.returncode:
             raise RuntimeError(f"mkvmerge exited {r.returncode}: {config.mask((r.stdout + r.stderr).strip())[-300:]}")
     except RuntimeError as ex:
@@ -1479,6 +1480,7 @@ def repair_text(r, cut=decide.REPAIR_CUT):
 TEXT_EXT = {"S_TEXT/UTF8": "srt", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ssa", "S_TEXT/WEBVTT": "vtt"}   # the extension of each text format
 BROKEN_END = ".broken-encoding.{}.txt"   # the end of the name of the file that keeps removed subtitle bytes, with its format's extension
 MISMATCH_END = ".mismatch.{}.txt"   # the same for a track that does not match the audio, see resub()
+FORCED_END = ".forced.{}.txt"   # the same for a full forced sidecar whose name without the forced tag is taken, see subtitles.side_unforce()
 
 
 def text_entry(lang, codec, mismatch=False):
@@ -1505,7 +1507,8 @@ def broken_plan(path, broken, taken=()):
     An entry's key is a track's place, as s3, or a sidecar's name. lang is its language tag or the language part of
     its name. data is the bytes of its file, or None for a plan made before they are read. ext is the extension of its
     format, srt by default. numbers are the numbers its name may take in a clash, the track's own by default. end is
-    the end of its name, BROKEN_END by default, and MISMATCH_END for a track that does not match.
+    the end of its name, BROKEN_END by default, MISMATCH_END for a track that does not match, and FORCED_END for a full
+    forced sidecar, see subtitles.side_unforce().
 
     The name is <base>.<lang>.broken-encoding.<ext>.txt beside the video at path, as Film.per.broken-encoding.srt.txt,
     or Film.eng.mismatch.srt.txt with MISMATCH_END.
@@ -1570,7 +1573,8 @@ def events_file(path, tid, codec, folder):
     """The path of the file mkvextract writes in folder of the ASS, SSA or WebVTT track tid of path, with its header
     from the track's codec private data. A garbled track's bytes go beside the video in it, see resub()."""
     out = os.path.join(folder, f"{tid}.{TEXT_EXT[codec]}")
-    r = subprocess.run(["ionice", "-c3", "nice", "-n", "19", "mkvextract", path, "tracks", f"{tid}:{out}"], capture_output=True, text=True, errors="replace")
+    r = ff.run(None, ["ionice", "-c3", "nice", "-n", "19", "mkvextract", path, "tracks", f"{tid}:{out}"], capture_output=True, text=True,
+               errors="replace", write=True)
     if r.returncode:   # 1 is a warning, and the bytes of a removed track never build on one
         raise RuntimeError(f"mkvextract exited {r.returncode}: {config.mask((r.stdout + r.stderr).strip())[-300:]}")
     return out
@@ -1621,13 +1625,14 @@ def cover_images(path, indexes, images, folder, timeout):
     return sums, names
 
 
-def cover_files(path, atts, folder, tag, timeout=None):
+def cover_files(path, atts, folder, tag, timeout=None, write=False):
     """{attachment id: the file in folder that one mkvextract call writes it to} for the attachments atts of path, as
-    mkvmerge -J lists them."""
+    mkvmerge -J lists them. write marks the read-back of a Swap step, see ff.run(): mkvextract makes a missing folder
+    again, so the job waits for it after a refused stop."""
     files = {a["id"]: os.path.join(folder, f"{tag}-{a['id']}") for a in atts}
     if files:
         r = checks.run_bounded(["mkvextract", path, "attachments", *[f"{i}:{f}" for i, f in files.items()]], timeout, capture_output=True, text=True,
-                               errors="replace")
+                               errors="replace", write=write)
         if r.returncode:
             raise RuntimeError(f"mkvextract exited {r.returncode}: {config.mask((r.stdout + r.stderr).strip())[-150:]}")
     return files
@@ -1757,7 +1762,7 @@ def moved_tracks(moves):
         clamp = (f"setts=time_base=1/1000:pts=max({t('PTS')}\\,0):dts=max({t('DTS')}\\,0)"
                  f":duration=if(lt({t('PTS')}\\,0)\\,max(1\\,{t('PTS')}+DURATION*{k}*TB*1000)\\,DURATION*{k}*TB*1000)")
         argv += ["-map", f"{n}:{at}", "-c", "copy", "-bsf:0", clamp, "-f", "matroska", out]
-    r = ff.run("remux.moved_tracks", argv, capture_output=True, text=True, errors="replace")
+    r = ff.run("remux.moved_tracks", argv, capture_output=True, text=True, errors="replace", write=True)
     lines = levels(r.stderr)
     for level, line in lines:   # "[sost#2:0/copy @ 0x..] Non-monotonic DTS; ...": output file 2 is the third move
         if level == "warning" and (m := re.match(r"\[\w+#(\d+):\d+/\w+ @ 0x[0-9a-f]+\] Non-monotonic DTS", line)):
@@ -1927,7 +1932,7 @@ def resub(path, j, st, apply, fixes, drop=(), ends=None, timed=None, recode=None
                 x = covers[i]["index"]
                 argv += [*([] if covers[i].get("hashed") else ["-map", f"0:{x}", "-c", "copy", "-copyinkf", "-f", "framemd5", md5]),
                          "-map", f"0:{x}", "-c", "copy", "-copyinkf", "-frames:v", "1", "-f", "data", img]
-            r = ff.run("remux.resub", argv, capture_output=True, text=True, errors="replace")
+            r = ff.run("remux.resub", argv, capture_output=True, text=True, errors="replace", write=True)
             if r.returncode or proof.bad_lines(r.stderr):
                 raise RuntimeError(f"ffmpeg exited {r.returncode}: {config.mask(r.stderr.strip())[-300:]}")
         for i, (srt, md5) in texts.items():   # an ASS, SSA or WebVTT file holds its header too, which mkvextract writes
@@ -1964,7 +1969,7 @@ def resub(path, j, st, apply, fixes, drop=(), ends=None, timed=None, recode=None
                                                              *(["--attachment-description", covers[i]["title"]] if covers[i].get("title") else []),
                                                              "--attach-file", img))])
         new_tmp(tmp, st)
-        r = subprocess.run(argv, capture_output=True, text=True, errors="replace")
+        r = ff.run(None, argv, capture_output=True, text=True, errors="replace", write=True)
         info["warnings"] = config.mask((r.stdout + r.stderr).strip())[-500:] or None
         if r.returncode or info["warnings"]:   # a warning may say mkvmerge left data out, as in repack()
             raise RuntimeError(f"mkvmerge exited {r.returncode}: {info['warnings']}")
@@ -1980,7 +1985,7 @@ def resub(path, j, st, apply, fixes, drop=(), ends=None, timed=None, recode=None
         at = {i: next((a for a in new.get("attachments") or [] if (uid(a) == uids.get(c.get("att")) if c.get("there") else
                                                                  a.get("file_name") == c["name"])), None) for i, c in covers.items()}
         try:   # read back byte for byte
-            back = cover_files(tmp, {a["id"]: a for a in at.values() if a}.values(), folder, "back") if not fault else {}
+            back = cover_files(tmp, {a["id"]: a for a in at.values() if a}.values(), folder, "back", write=True) if not fault else {}
         except RuntimeError as ex:
             fault = str(ex)
         for i, (img, _) in pics.items():

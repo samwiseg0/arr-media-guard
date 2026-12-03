@@ -815,9 +815,11 @@ def main(argv=None):
             r = full(a.path, a.index, a.runtime, a.second, a.yield_gate, a.yield_queue, a.cache, a.model_dir, lid.job_arg(a.yield_job))
     except Exception as e:   # the hook reads one JSON line either way
         r = {"error": f"{type(e).__name__}: {e}"[:300]}
-    print(json.dumps(r))
+    print(json.dumps(dict(r, refused=lid.SAID) if lid.SAID else r))
     return 0 if "error" not in r else 1
 
 
 if __name__ == "__main__":
+    from . import ff
+    ff.SAY = lid.SAID.append   # the lines go in the JSON answer, see lid.SAID
     sys.exit(main())

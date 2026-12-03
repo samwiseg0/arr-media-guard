@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 samwiseg0
 """The packet proof of a conversion and the damage checks of its original."""
-import array, collections, concurrent.futures, contextlib, fractions, hashlib, heapq, itertools, json, os, re, shutil, subprocess, threading, uuid
+import array, collections, concurrent.futures, contextlib, fractions, hashlib, heapq, itertools, json, os, re, shutil, subprocess, uuid
 
-from . import checks, cli, config, content, convert, decide, ff, matroska, mp4, runner, subsync, subtitles, ts
+from . import checks, config, content, convert, decide, ff, matroska, mp4, runner, subsync, subtitles, ts
 
 
 PROOF_RATE = 10e6         # bytes a second a proof read must reach at least, else it times out
@@ -539,13 +539,11 @@ def packet_places(path, folder, timeout, clean=False):
     folder."""
     argv = ["ionice", "-c3", "nice", "-n", "19", "ffprobe", "-v", "error", "-show_entries",
             "packet=stream_index,pts_time,dts_time,duration_time,size,pos", "-of", "csv=p=0", path]
-    out, nan, late = {}, float("nan"), []
-    with open(os.path.join(folder, f"{uuid.uuid4().hex}.err"), "w+") as err, \
-            ff.popen("proof.packet_places", argv, stdout=subprocess.PIPE, stderr=err, text=True, errors="replace") as r:
-        timer = threading.Timer(timeout, lambda: late.append(r.kill()))
-        timer.start()
+    out, nan = {}, float("nan")
+    with open(os.path.join(folder, f"{uuid.uuid4().hex}.err"), "w+") as err:
+        r = ff.popen("proof.packet_places", argv, stdout=subprocess.PIPE, stderr=err)
         try:
-            for line in r.stdout:
+            for line in ff.Pipe(r, timeout).lines():   # raises TimeoutExpired after timeout seconds
                 p = line.split(",")
                 if len(p) >= 6 and p[4] not in ("0", "N/A"):
                     times, places, durations = out.get(int(p[0])) or out.setdefault(int(p[0]), (array.array("d"), array.array("q"), array.array("d")))
@@ -554,11 +552,10 @@ def packet_places(path, folder, timeout, clean=False):
                     places.append(-1 if p[5].strip() == "N/A" else int(p[5]))
                     durations.append(nan if p[3] == "N/A" else float(p[3]))
             code = r.wait()
-        finally:
-            timer.cancel()
+        finally:   # ffprobe must not run on, or the system refused its stop, see ff.stop()
+            r.stdout.close()
+            ff.stop(r)
         ff.check_stop()   # a stop killed ffprobe, so the read is cut short
-        if late:
-            raise subprocess.TimeoutExpired(argv, timeout)
         err.seek(0)
         text = err.read()
         bad = bad_lines(text) if clean and not code else []
@@ -890,8 +887,9 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
                 f.result()
             ff.check_stop()
         (ha, ta), (hb, tb), pa, pb = a_.result(), b_.result(), pa_.result(), pb_.result()
-    except BaseException:   # a stop or a failed read: no ffmpeg of the proof reads on
-        cli.kill_children()
+    except BaseException:   # a stop or a failed read: no ffmpeg of the proof reads on. The pool's threads reap them.
+        for pid in ff.kill_children():
+            ff.refused(pid)
         raise
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -1630,14 +1628,13 @@ def hevc_packets(path, index, timeout):
         raise RuntimeError(f"ffprobe did not read the packets of {os.path.basename(path)}: {config.mask(r.stderr.strip())[-200:]}")
     p = ff.popen("proof.hevc_packets.data", ["ionice", "-c3", "nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", f"0:{index}", "-c", "copy",
                           "-copyinkf", "-f", "data", "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    timer = threading.Timer(timeout, p.kill)
-    timer.start()
+    data_of = ff.Pipe(p, timeout)   # raises TimeoutExpired after timeout seconds
     try:
         for row in r.stdout.splitlines():
             pts, dts, size, flags = (row.split(",") + ["", "", "0", ""])[:4]
             if not size.isdigit() or not int(size):
                 continue
-            data, units, at = p.stdout.read(int(size)), [], 0
+            data, units, at = data_of.read(int(size)), [], 0
             if len(data) != int(size):
                 raise RuntimeError(f"ffmpeg read fewer bytes of stream {index} of {os.path.basename(path)} than ffprobe")
             while at < len(data):
@@ -1648,12 +1645,12 @@ def hevc_packets(path, index, timeout):
                 if not 32 <= (unit[0] >> 1) & 63 <= 35:
                     units.append(unit)
             yield pts, dts, "K" in flags, units
-        if p.stdout.read(1):
+        if data_of.read(1):
             raise RuntimeError(f"ffmpeg read more bytes of stream {index} of {os.path.basename(path)} than ffprobe")
-    finally:
-        timer.cancel()
-        p.kill()
-        p.wait()
+        p.wait()   # the read reached the end of the pipe, so ffmpeg ends on its own and no stop is due
+    finally:   # ffmpeg must not run on, or the system refused its stop, see ff.stop()
+        p.stdout.close()
+        ff.stop(p)
         ff.check_stop()   # a stop killed ffmpeg, so the read is cut short
 
 

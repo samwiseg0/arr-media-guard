@@ -268,7 +268,8 @@ def check(heard, cues, lang, duration, gain=True):
     got = sorted((g for g in got if g["words"] >= MIN_WORDS), key=lambda g: g["at"])   # in time order, for the ratio
     lap = ", ".join(f'{g["overlap"]:.0%}' for g in got)
     if len(got) < 2:
-        return dict(out, verdict="unknown", why=f"{few} of {len(got) + few} windows hold under {MIN_WORDS} heard words")
+        return dict(out, verdict="unknown", why=f"{few} of {len(got) + few} windows hold under {MIN_WORDS} heard words" if len(got) + few >= 2
+                    else f"the check judged {len(got) + few} window{'s' * (len(got) + few != 1)}, and a verdict needs two")
     if all(g["overlap"] >= MATCH for g in got):
         return dict(out, verdict="match", why=f"the heard words match the cues at {lap}", timing=timing(got, cues, duration, gain))
     if all(g["overlap"] <= MISMATCH for g in got):

@@ -2074,9 +2074,9 @@ def coordinate(lock, pending):
         if stop:
             if not told:
                 told = True
-                for pid, _, _ in running.values():
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(pid, signal.SIGTERM)
+                for pid, _, _ in running.values():   # a job process that refuses it runs its job to the end, and this loop waits for it
+                    if not ff.kill(pid, signal.SIGTERM):
+                        ff.refused(pid)
             if not running:
                 kept = plex.save_plex(pending)
                 logs.log(dict(source="hook", result="warning", note=f"stopped by SIGTERM, {len(kept)} Plex analyze requests kept for the next worker",

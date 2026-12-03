@@ -1434,18 +1434,6 @@ def advance(state, order, fid):
     state.update(done=sorted(i for i in done if i > state["last"]), checked=state["checked"] + 1)
 
 
-def kill_children():
-    """SIGKILL every child of this process: the ffmpeg, ffprobe and mkvmerge runs of the scan workers."""
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-            if ppid == os.getpid():
-                os.kill(int(pid), signal.SIGKILL)
-        except (OSError, ValueError, IndexError):   # gone meanwhile
-            pass
-
-
 def scan_class(r):
     """The class of a scan list line: BROKEN, CHECK, or HEADER for a header issue with no sign of damage. A HEADER line
     says whether a remux would repair it, which the hook and backfill --apply do."""
@@ -1511,8 +1499,9 @@ def scan(app, a, kind):
                         print(f'{scan_class(line):<7} {label} | {scan_text(line)}', flush=True)
                     advance(state, order, fid)
                     store.put("scan", name, state)
-            while not all(f.done() for f in running):   # a stop: end the files in flight
-                kill_children()
+            while not all(f.done() for f in running):   # a stop: end the files in flight. A child that refused its stop runs to its end.
+                for pid in ff.kill_children():
+                    ff.refused(pid)
                 concurrent.futures.wait(running, timeout=0.2)
     finally:
         for s, h in handlers.items():
@@ -1574,7 +1563,7 @@ def mkvmerge_lines():
     """The --selftest lines of the mkvmerge on PATH: its version, and one warning when it is older than MKVMERGE_MIN or
     its version does not read. The warning names the README's install steps and never fails the selftest."""
     try:
-        said = subprocess.run(["mkvmerge", "--version"], capture_output=True, text=True, errors="replace", timeout=30).stdout
+        said = ff.run(None, ["mkvmerge", "--version"], capture_output=True, text=True, errors="replace", timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         said = ""
     m = re.match(r"mkvmerge v(\d+)((?:\.\d+)*)", said)
@@ -1622,7 +1611,7 @@ def job_proc(pid):
     except (OSError, TypeError, ValueError):
         return None
     ours = os.path.basename(argv[0]).startswith(b"python") and any(os.path.basename(a) == b"arr-media-guard" for a in argv)
-    return convert.proc_start(pid) if ours else None
+    return ff.started(int(pid)) if ours else None
 
 
 def worker_held():
@@ -1790,8 +1779,9 @@ def wait_background():
             time.sleep(config.POLL)
     except KeyboardInterrupt:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGINT)
-        sys.exit(130)   # only when SIGINT is blocked, so the kill did not end the process
+        with contextlib.suppress(PermissionError):   # a security module may refuse it too
+            os.kill(os.getpid(), signal.SIGINT)
+        sys.exit(130)   # only when SIGINT is blocked or refused, so the kill did not end the process
     print("no background job runs")
 
 

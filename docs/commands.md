@@ -265,6 +265,9 @@ arr-media-guard --check "/data/movies/Film A (2000)/Film A (2000).mkv" --apply  
 - A conversion that cannot keep its original is skipped before the remux. The dry run says so too.
 - A sidecar subtitle that does not match the audio gets a name players skip beside the video, as
   `Film.en.mismatch.srt.txt`, as on an import. With every such name taken it moves to the kept originals.
+- A forced sidecar that holds the full dialogue loses the forced tag of its name, as on an import: `Film.en.forced.srt`
+  becomes `Film.en.srt`. When another file holds that name, it gets `Film.en.forced.srt.txt`, which players skip. A
+  conversion muxes such a sidecar with no forced flag.
 - The nightly audit removes the kept originals after `KEEP_ORIGINALS_DAYS`. At `0` AMG keeps nothing. A remux of the
   subtitles then keeps every track. A conversion of a file that an app lists deletes the original and those sidecars,
   as an import does.
