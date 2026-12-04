@@ -55,8 +55,9 @@ The tests need pytest. The tests on real media files need `ffmpeg` and mkvtoolni
 missing. The README's [Install on a host](../README.md#install-on-a-host) installs mkvtoolnix 102.
 The alert texts take most language names from `mkvmerge --list-languages`, so the text tests need mkvmerge 102 on
 PATH too. They fail without it.
-The burned-in subtitle tests on media in `tests/test_burnin.py` also need numpy, onnxruntime, PyAV and the text
-models, and skip without them.
+The burned-in subtitle tests on media in `tests/test_burnin.py` run their checks in the venv of the language detection
+install at `ARR_LID_DIR`, which holds numpy, onnxruntime and PyAV. They need the text models in its models folder, or
+in `ARR_LID_MODEL_DIR`, and skip without them. CI installs no such venv, so they skip there.
 The tests of the PyAV video windows need a language detection install with PyAV, at `ARR_LID_DIR` (default
 `/opt/arr-media-guard-lid`), and skip without one.
 With pytest-xdist installed, `python -m pytest -q -n auto` runs them on every core, as CI does.

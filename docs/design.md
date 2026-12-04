@@ -4269,6 +4269,29 @@ picks the script, and they count as read. So 10 Korean lines outvote one Latin s
 Latin sign of 7 letters made the script Latin, too few letters named no language, and the job only alerted. Text in a
 script that no recognizer has, such as Thai, Arabic or Hebrew, keeps the verdict it had before the Korean recognizer.
 
+A *CJK line* is a line that the Chinese recognizer reads at `rec_conf` with 2 or more Han or kana letters
+(`cjk_letters`). Only CJK lines add Han and kana letters to the letter count, and only when 3 or more of them
+(`cjk_lines`) hold different letters. The letters are keyed as scene text is, so one sign seen in many frames counts
+once. `scene_text()` keeps a sign of 2 Han letters, because its key is under 4 letters. With fewer than 3, the Han and
+kana letters leave the count, and the script falls to the other letters or to the rule for lines that do not read. The
+lines still count as read. Before, one Han letter named Chinese: a Korean number plate read as "102室84944", a sign, or a
+Hindi line misread as Han letters. Chinese text is not English, so a full burn-in re-grabbed where the check now alerts
+that it could not read the language. On the Korean review corpus, 19 of 927 sets of 10 lines leave Chinese, and all of
+them name no language: 7 Hindi sets, 9 Korean sets, 1 English set with a sign read as one Han letter, 1 set of 2 Korean
+lines among noise and 1 Japanese set in degraded styles with 2 CJK lines. No Korean, English or other verdict moves. On
+the review corpus of Chinese text, 1115 sets, one 2-Han sign in 3 or 5 of the 10 picked frames among lines that do not
+read named Chinese in 75 of 80 sets with each line counted, and in none as one text. The key moved one Chinese set to no
+language. It held one sentence twice, read with and without a full stop, and one other Chinese line.
+
+The Chinese recognizer knows 5 kana (マ, シ, サ, ジ and の) and drops most others, so Japanese text named Chinese. When
+the Han letters win, one CJK line with a kana letter names Japanese. On the Korean review corpus, 20 of 29 made-up
+Japanese sets that named Chinese and 7 of 10 sets of a real Japanese burn-in name Japanese. On the Chinese review
+corpus, 92 of 150 made-up Japanese sets name Japanese, 52 keep Chinese and 6 name no language. A set keeps Chinese when
+no CJK line among its picked lines holds a kana letter, as Japanese credits in kanji alone do. No Chinese line read as
+a CJK line held a kana letter (0 of 572), and no set of plain Chinese text names Japanese (0 of 603). Chinese text that
+borrows a real の, such as a shop name, names Japanese (40 of 40 sets). Japanese text on Japanese audio is in the
+language of the audio, so the item is re-grabbed once, see below.
+
 A review corpus set the rule. At 32 pixels the Korean recognizer gave 150 of 171 made-up Korean lines as Korean lines.
 It gave 46 of 47 real Korean lines, 44 of 45 subtitle lines of one film and 2 lines of news text in another. 940
 lines in 22 other scripts, noise and missing glyphs reach the Korean recognizer, 15 of them real, and it gave 1. At the

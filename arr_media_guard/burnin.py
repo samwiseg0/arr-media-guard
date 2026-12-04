@@ -114,6 +114,13 @@ LIMITS = {
     "kor_share": 0.5,      # and their share of the lines that the Chinese recognizer fails, at least. Korean text
                            # gave 150 of 171 made-up Korean lines and 46 of 47 real ones. 940 lines in 22 other
                            # scripts, noise and missing glyphs, 15 of them real, gave 1.
+    "cjk_letters": 2,      # Han and kana letters in the Chinese read of a CJK line, at least, see language()
+    "cjk_lines": 3,        # CJK lines with different letters whose Han and kana letters join the vote, at least. Of
+                           # 927 sets of the Korean review corpus, 19 named Chinese from a sign or a misread and now name
+                           # no language: 7 Hindi, 9 Korean, 1 English set with a sign read as one Han letter, 1 set of 2
+                           # Korean lines among noise and 1 Japanese set in degraded styles. No other verdict moved. One
+                           # 2-Han sign in 3 or 5 of 10 frames named Chinese in 75 of 80 sets of the CJK review corpus.
+                           # As one text, it names Chinese in none.
 }
 # Method B: subtitle strokes are short bright runs with a darker pixel close on both sides. On a cartoon outline the
 # polarity is the reverse, and a bright area is a long run.
@@ -439,6 +446,7 @@ def script_of(text):
 
 
 CJK = {"han": "chi", "kana": "jpn", "hangul": "kor"}
+HAN_KANA = ("han", "kana")   # the letters of a CJK line, see language()
 
 
 def read_line(ocr, f, bx):
@@ -453,6 +461,12 @@ def read_line(ocr, f, bx):
     return reads[bx]
 
 
+def letters(text):
+    """The letters of text in lower case, with no spaces, punctuation or digits. A CJK letter counts as one. A line of
+    scene text and a CJK line are keyed by them."""
+    return "".join(c.lower() for c in text if c.isalpha())
+
+
 def scene_text(ocr, frames):
     """{key: occasions} of the scene text in the subtitle lines of frames, such as a nameplate or a sign, and those
     lines leave each frame's "sub". The key of a line that reads at rec_conf or more is its letters in lower case, with
@@ -465,7 +479,7 @@ def scene_text(ocr, frames):
         for band, bxs in f["sub"].items():
             for bx in bxs:
                 txt, conf = read_line(ocr, f, bx)[:2]
-                key = "".join(c.lower() for c in txt if c.isalpha()) if conf >= LIMITS["rec_conf"] else ""
+                key = letters(txt) if conf >= LIMITS["rec_conf"] else ""
                 lines.append((f, band, bx, key))
                 if len(key) >= LIMITS["scene_letters"]:
                     seen.setdefault(key, []).append(f["at"])
@@ -491,6 +505,15 @@ def language(ocr, frames):
     Lines that mostly do not read are in a script the recognizers lack: not English, language unknown. Cyrillic that
     reads names no language, so it is None.
 
+    A CJK line is a line that the Chinese recognizer reads at rec_conf with cjk_letters Han or kana letters. Only CJK
+    lines add Han and kana letters to the count of the script, and only when there are cjk_lines of them with
+    different letters(). With fewer, the count falls to the other scripts or to the rule for lines that do not read,
+    and the lines still count as read. So one Han letter on a sign or a number plate, two in a misread of another
+    script, or one sign of 2 Han letters in many frames, name no language. scene_text() keeps such a sign, because its
+    key is under scene_letters. When the Han letters win, one CJK line with a kana letter names Japanese. The Chinese
+    recognizer knows 5 kana, and mostly keeps の, so Chinese text that borrows a real の, as a shop name can, names
+    Japanese too.
+
     The Korean recognizer reads each line whose Chinese read is under rec_conf or holds under 2 letters. The Chinese
     recognizer reads some Hangul lines at rec_conf as a dot, a digit or one Han letter. A line that the Korean
     recognizer reads at rec_conf or more is a Korean line when Hangul syllables are at least half of its characters
@@ -503,7 +526,7 @@ def language(ocr, frames):
     subbed = [f for f in frames if f["kind"] == "speech" and f["sub"]]
     k = LIMITS["rec_frames"]
     pick = [subbed[int(i * len(subbed) / k)] for i in range(k)] if len(subbed) > k else subbed
-    texts, sc, lines, read, kor, tried = [], dict.fromkeys(script_of(""), 0), 0, 0, [], 0
+    texts, sc, lines, read, kor, tried, cjk, keys = [], dict.fromkeys(script_of(""), 0), 0, 0, [], 0, [], set()
     for f in pick:
         for bxs in f["sub"].values():
             for bx in bxs:
@@ -511,7 +534,11 @@ def language(ocr, frames):
                 got = script_of(ch)
                 if ch_conf >= LIMITS["rec_conf"]:
                     for s, c in got.items():
-                        sc[s] += c
+                        if s not in HAN_KANA:
+                            sc[s] += c
+                    if got["han"] + got["kana"] >= LIMITS["cjk_letters"]:
+                        cjk.append(got)
+                        keys.add(letters(ch))
                 if ch_conf < LIMITS["rec_conf"] or sum(got.values()) < 2:
                     tried += ch_conf < LIMITS["rec_conf"]
                     ko, ko_conf = ocr.read(f["rgb"], bx, "kor")
@@ -526,11 +553,14 @@ def language(ocr, frames):
     if len(kor) >= LIMITS["kor_lines"] and len(kor) >= LIMITS["kor_share"] * tried:
         sc["hangul"] += sum(n for n, _ in kor)
         read += sum(1 for _, was_read in kor if not was_read)
+    if len(keys) >= LIMITS["cjk_lines"]:
+        for s in HAN_KANA:
+            sc[s] = sum(g[s] for g in cjk)
     script = max(sc, key=sc.get) if sum(sc.values()) else None
     if script == "latin":
         lang = latin_language(texts)
-    elif script in CJK:
-        lang = CJK[script]
+    elif script in CJK:   # the Chinese recognizer reads most kana as Han letters, so one kana in a CJK line names Japanese
+        lang = "jpn" if script == "han" and any(g["kana"] for g in cjk) else CJK[script]
     elif lines >= 3 and read < LIMITS["unread"] * lines:
         lang = "other"
     else:

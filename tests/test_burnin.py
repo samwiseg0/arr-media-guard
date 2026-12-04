@@ -17,8 +17,9 @@
 
 The rules run on made-up boxes and lines with the stdlib alone. The tests on media make clips with ffmpeg: a plain
 background, a tone while someone "speaks", and made-up subtitle lines burned in with the subtitles filter. A fake
-Silero VAD hears the tone as speech. They run only where numpy, onnxruntime, PyAV, ffmpeg and the models exist
-(ARR_LID_MODEL_DIR, default /opt/arr-media-guard-lid/models, with the models in its ocr folder).
+Silero VAD hears the tone as speech. Their checks run in the venv of the language detection install that ARR_LID_DIR
+names, where numpy, onnxruntime and PyAV are, see in_lid(). They skip without ffmpeg, that venv or the text models in
+its models folder (or in ARR_LID_MODEL_DIR).
 
 Run: pytest tests/test_burnin.py
 """
@@ -41,7 +42,6 @@ FILES = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, FILES)
 from arr_media_guard import burnin, lid  # noqa: E402
 
-MODEL_DIR = os.environ.get("ARR_LID_MODEL_DIR", lid.MODEL_DIR)
 W, H = 640, 352
 
 
@@ -170,8 +170,9 @@ ENGLISH = ["Where are we going", "I want to know what you think", "There is noth
     ([(t, 0.9) for t in ENGLISH], (True, "eng", "latin", 5, 5)),
     ([("Dónde está el coche", 0.9), ("No sé qué hacer ahora", 0.9), ("Tengo que hablar con ella", 0.9), ("Es muy tarde para eso", 0.9),
       ("Vamos a casa por favor", 0.9)], (False, None, "latin", 5, 5)),
-    ([("我们走吧", 0.9), ("你在哪里", 0.9)], (False, "chi", "cjk", 2, 2)),
-    ([("我", 0.9)] * 3, (False, "chi", "cjk", 3, 3)),   # a line of one letter gets the Korean read and keeps its letter
+    ([("我们走吧", 0.9), ("你在哪里", 0.9), ("他们来了", 0.9)], (False, "chi", "cjk", 3, 3)),
+    ([("我们走吧", 0.9), ("你在哪里", 0.9)], (None, None, None, 2, 2)),   # 2 CJK lines, under cjk_lines
+    ([("我", 0.9)] * 3, (None, None, None, 3, 3)),   # a line of one letter is no CJK line. It gets the Korean read and counts as read.
     ([("か", 0.2), ("ab", 0.2), ("c", 0.1)], (False, None, "other", 3, 0)),
     ([("Где ты", 0.9), ("Я здесь", 0.9)], (None, None, "other", 2, 2)),
     ([(t, 0.9) for t in ("Kowalski and McNamara", "Brzezinski Vladivostok", "Przemyslaw Krzysztof Wojciechowski", "Why did Szczepanski",
@@ -184,8 +185,8 @@ ENGLISH = ["Where are we going", "I want to know what you think", "There is noth
     ([], (None, None, None, 0, 0)),
 ])
 def test_language_of_the_lines(read, want):
-    """English reads as English. Spanish Latin text is not English and names no language. Han letters are Chinese.
-    Lines that mostly do not read are in a script the recognizers lack. Cyrillic, few letters and a small English share
+    """English reads as English. Spanish Latin text is not English and names no language. Han letters in 3 lines are
+    Chinese. Lines that mostly do not read are in a script the recognizers lack. Cyrillic, few letters and a small English share
     name no language."""
     latin = lambda t: burnin.script_of(t)["latin"] > sum(burnin.script_of(t).values()) / 2
     # The Korean recognizer reads a line that the Chinese one fails or reads with under 2 letters, here as nothing.
@@ -290,6 +291,53 @@ def test_a_korean_line_that_counts_as_read_counts_once():
     assert korean(lines) == (False, "kor", "cjk", 4, 4)
 
 
+def test_the_limits_of_the_cjk_rule():
+    assert {k: burnin.LIMITS[k] for k in ("cjk_letters", "cjk_lines")} == {"cjk_letters": 2, "cjk_lines": 3}
+
+
+ZH = [{"ch": (t, 0.9)} for t in ("你在哪里", "我们走吧", "他们来了")]   # Chinese lines
+JA = [{"ch": (t, 0.9)} for t in ("どこへ行くの", "なにをするの", "だれがいるの")]   # Japanese lines of kana
+NONE = {"ch": ("", 0.0)}   # a line that no recognizer reads
+
+
+@pytest.mark.parametrize("lines, want", [
+    ([{"ch": ("国", 0.9)}] + [NONE] * 9, (False, None, "other", 10, 1)),   # one Han sign: the lines do not read
+    ([{"ch": ("102室84944", 0.9)}] + [NONE] * 2, (None, None, None, 3, 1)),   # a number plate
+    ([{"ch": ("可B!可1", 0.9)}, {"ch": ("可B!叮1", 0.9)}] + [NONE] * 8, (None, None, "latin", 10, 2)),   # 2 CJK lines, a misread of another script
+    (ZH[:2], (None, None, None, 2, 2)),
+    (ZH + [NONE] * 7, (False, "chi", "cjk", 10, 3)),
+    # 3 CJK lines. A line with one Han letter adds none, so the Latin letters win.
+    ([{"ch": (t, 0.9)} for t in ("你好", "我们", "他们")] + [{"ch": ("国 AB", 0.9), "en": ("AB", 0.9)}] * 4, (None, None, "latin", 7, 7)),
+    ([{"ch": (t, 0.59)} for t in ("你好", "我们", "他们")], (False, None, "other", 3, 0)),   # under rec_conf
+    (JA, (False, "jpn", "cjk", 3, 3)),   # kana outvote Han
+    (JA[:2], (None, None, None, 2, 2)),
+    (JA + [{"ch": ("Hello", 0.9), "en": ("Hello", 0.9)}], (False, "jpn", "cjk", 4, 4)),   # kana outvote Latin
+    ([{"ch": ("出口", 0.9)}] * 3 + [NONE] * 7, (None, None, None, 10, 3)),   # one sign of 2 Han letters in 3 frames
+    ([{"ch": (t, 0.9)} for t in ("出口", "出口!", "出口1")] + [NONE] * 7, (None, None, None, 10, 3)),   # marks and digits are no letters
+    ([{"ch": (t, 0.9)} for t in ("出口", "警察", "银行")] + [NONE] * 7, (False, "chi", "cjk", 10, 3)),   # 3 signs
+])
+def test_han_and_kana_letters_name_a_language_only_from_enough_cjk_lines(lines, want):
+    """A CJK line is a line that the Chinese recognizer reads at rec_conf with cjk_letters Han or kana letters. Only CJK
+    lines add those letters to the vote, and only when there are cjk_lines of them with different letters. One Han
+    letter on a sign or a plate, two Han letters in a misread of another script, or one sign of 2 Han letters in many
+    frames named Chinese before."""
+    assert korean(lines) == want
+
+
+@pytest.mark.parametrize("lines, want", [
+    ([{"ch": (t, 0.9)} for t in ("お前は誰だ", "東京大学", "大阪駅前")], "jpn"),   # Han letters win, and one line holds kana
+    ([{"ch": (t, 0.9)} for t in ("私の家", "東京大学", "大阪駅前")], "jpn"),   # one kana letter
+    ([{"ch": (t, 0.9)} for t in ("小林の店今天開幕", "这个村子很安静", "我们走吧")], "jpn"),   # Chinese text that borrows a real の
+    (KOR[:9] + [{"ch": (t, 0.9)} for t in ("私の家", "彼の車", "君の名前")], "kor"),   # Hangul letters win
+    ([{"ch": (t, 0.9)} for t in ("東京大学", "大阪駅前", "京都大学")], "chi"),   # Japanese credits in kanji alone read as Chinese
+    (ZH + [{"ch": ("の", 0.9)}], "chi"),   # a kana letter in a line that is no CJK line
+])
+def test_one_cjk_line_with_kana_names_japanese(lines, want):
+    """The Chinese recognizer reads most kana of Japanese text as Han letters. When the Han letters win, one CJK line
+    with a kana letter names Japanese. Chinese text that borrows a real の names Japanese too."""
+    assert korean(lines)[1] == want
+
+
 class TextOcr:
     """A stub recognizer: box bx reads as texts[bx], (text, conf). The English model reads en[bx] when en holds bx.
     reads lists each (bx, model)."""
@@ -376,7 +424,7 @@ def test_the_key_of_a_latin_line_is_the_english_read():
 
 
 @pytest.mark.parametrize("ch, en, script", [
-    ([("Hello 你", 0.9), ("你好你好你好", 0.9)], ("Hello there my friend", 0.9), "cjk"),   # the Chinese read's letters count
+    ([("Hello 你好", 0.9), ("你好你好你好", 0.9), ("你好你好", 0.9)], ("Hello there my friend", 0.9), "cjk"),   # the Chinese read's letters count
     ([("Hello there", 0.9)], ("Hello there", 0.3), "latin"),   # at the Chinese read's conf
 ])
 def test_the_script_comes_from_the_chinese_read(ch, en, script):
@@ -775,14 +823,44 @@ def test_each_recognizer_reads_at_its_training_height():
 
 # --- media ------------------------------------------------------------------------------------------------------------
 
-def need_media():
-    for m in ("numpy", "onnxruntime", "av"):
-        pytest.importorskip(m)
-    if shutil.which("ffmpeg") is None or not burnin.ready(MODEL_DIR)[0]:
-        pytest.skip("no ffmpeg or no models")
-
-
 CYCLE, ON, OFF = 8, 1, 5   # someone speaks from 1 to 5 seconds of every 8
+
+
+def lid_install():
+    """(Python, model folder) of the language detection install that ARR_LID_DIR names. The text models are in its
+    models folder, as in an install, or in ARR_LID_MODEL_DIR. The test skips without them."""
+    lid_dir = os.environ.get("ARR_LID_DIR", "/opt/arr-media-guard-lid")
+    py, models = os.path.join(lid_dir, "venv", "bin", "python"), os.environ.get("ARR_LID_MODEL_DIR", os.path.join(lid_dir, "models"))
+    if shutil.which("ffmpeg") is None or not os.path.exists(py) or not burnin.ready(models)[0]:
+        pytest.skip("needs ffmpeg, and a language detection install with the text models, see ARR_LID_DIR")
+    return py, models
+
+
+# The start of each check in_lid() runs. N is 12 keyframes per class, so a check takes seconds. A fake Silero VAD hears
+# each loud frame of 512 samples as speech, and lid.speech() gives the spans of every CYCLE.
+PRELUDE = f"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from arr_media_guard import burnin, lid
+MODELS, ARGS = sys.argv[2], sys.argv[3:]
+burnin.N = 12
+vad = type(sys)("faster_whisper.vad")
+vad.get_vad_model = lambda: lambda a: (np.abs(a.reshape(-1, 512)).max(axis=1) > 0.1).astype(np.float32)
+sys.modules["faster_whisper"], sys.modules["faster_whisper.vad"] = type(sys)("faster_whisper"), vad
+lid.speech = lambda *a, **k: {{"spans": [[k * {CYCLE} + {ON}, k * {CYCLE} + {OFF}] for k in range(15)], "cached": True}}
+run_full = lambda path, **kw: burnin.full(path, 0, 120.0, model_dir=MODELS, **kw)
+out = lambda x: print(json.dumps(x))
+"""
+
+
+def in_lid(code, *args):
+    """The JSON line that code prints last with out(). code runs after PRELUDE in the Python of lid_install(), with the
+    model folder in MODELS and args in ARGS. The suite's Python has no numpy, so a check of the media runs there."""
+    py, models = lid_install()
+    r = subprocess.run([py, "-c", PRELUDE + code, FILES, models, *map(str, args)], capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    return json.loads(r.stdout.splitlines()[-1])
 LINES = ["Where did you put the keys", "I told you we would be late again", "No", "Come here and look at this",
          "Nobody ever listens to me in this house", "Fine", "We should have left an hour ago", "What is that noise",
          "It is only the wind", "Close the door before the cat gets out", "Are you hungry", "Then we eat now",
@@ -812,7 +890,7 @@ def make(folder, name, secs=120, vf=None, speech=None, size="640x360", rate=5, e
 
 @pytest.fixture(scope="module")
 def clips(tmp_path_factory):
-    need_media()
+    lid_install()
     d = str(tmp_path_factory.mktemp("burnin"))
     every = srt(os.path.join(d, "every.srt"), range(15))
     clock = "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='%{pts\\:hms}':fontsize=20:fontcolor=white:borderw=2:x=(w-tw)/2:y=h-th-24"
@@ -830,25 +908,6 @@ def clips(tmp_path_factory):
             "dir": d}
 
 
-@pytest.fixture
-def fake(monkeypatch):
-    """N is 12 keyframes per class, so a check takes seconds. A fake Silero VAD hears each loud frame of 512 samples
-    as speech, and lid.speech() gives the spans of every CYCLE."""
-    import numpy as np
-    monkeypatch.setattr(burnin, "N", 12)
-    vad = type(sys)("faster_whisper.vad")
-    vad.get_vad_model = lambda: lambda a: (np.abs(a.reshape(-1, 512)).max(axis=1) > 0.1).astype(np.float32)
-    monkeypatch.setitem(sys.modules, "faster_whisper", type(sys)("faster_whisper"))
-    monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
-    spans = [[k * CYCLE + ON, k * CYCLE + OFF] for k in range(15)]
-    monkeypatch.setattr(burnin.lid, "speech", lambda path, idx, cache, gate=None, queue=None, job=None: {"spans": spans, "cached": True})
-    return spans
-
-
-def run_full(path, **kw):
-    return burnin.full(path, 0, 120.0, model_dir=MODEL_DIR, **kw)
-
-
 @pytest.mark.parametrize("name, quick, label", [
     ("clean", "clean", "none"),
     ("full", "flagged", "full"),
@@ -856,108 +915,120 @@ def run_full(path, **kw):
     ("partial", "flagged", "partial"),
     ("clock", "clean", "none"),
 ])
-def test_the_checks_on_made_up_clips(clips, fake, name, quick, label):
+def test_the_checks_on_made_up_clips(clips, name, quick, label):
     """A clean clip is clean and none. Lines burned in while someone speaks are flagged and full, at the bottom or at
     the top. Lines in 4 of 15 stretches of speech are partial. A clock at the bottom of every frame is an overlay."""
     if not clips[name]:
         pytest.skip("no DejaVu font for the clock")
-    q = burnin.quick(clips[name], 0, 120.0)
+    q, r = in_lid("out([burnin.quick(ARGS[0], 0, 120.0), run_full(ARGS[0])])", clips[name])
     assert (q["result"], q["windows"], q["speech_frames"], q["silence_frames"], q["hdr"], q["no_cues"]) == (quick, 1, 12, 12, False, False), q
-    r = run_full(clips[name])
     assert (r["label"], r["speech_frames"], r["silence_frames"], r["second"], r["spans_cached"]) == (label, 12, 12, False, True), r
     if label == "full":
         assert (r["english"], r["text_lang"], r["script"]) == (True, "eng", "latin") and r["lines_read"] >= 5, r
 
 
 @pytest.mark.parametrize("trc", ["smpte2084", "arib-std-b67"])
-def test_quick_reads_the_transfer_of_pq_and_hlg_video(clips, fake, trc):
+def test_quick_reads_the_transfer_of_pq_and_hlg_video(clips, trc):
     """The sampler reads the transfer from the video stream. A clean PQ or HLG clip is unsure. A burned one is
     flagged, because the lines of a made-up clip are bright enough for method B."""
     tag = f"setparams=color_trc={trc}"
     clean = make(clips["dir"], f"clean-{trc}", vf=tag)
     burned = make(clips["dir"], f"full-{trc}", vf=f"subtitles={os.path.join(clips['dir'], 'every.srt')},{tag}")
-    got = [burnin.quick(path, 0, 120.0) for path in (clean, burned)]
+    got = in_lid("out([burnin.quick(path, 0, 120.0) for path in ARGS])", clean, burned)
     assert [(q["result"], q["hdr"], q["speech_frames"]) for q in got] == [("unsure", True, 12), ("flagged", True, 12)], got
 
 
-def test_quick_finds_a_matroska_file_without_cues(clips, fake, tmp_path):
+def test_quick_finds_a_matroska_file_without_cues(clips, tmp_path):
     """ffmpeg writes no cues into a pipe. quick() finds that before it hears a window. A Matroska file with cues
     passes, and so do MP4 and TS files, which seek by other means."""
     path = str(tmp_path / "nocues.mkv")
     with open(path, "wb") as out:
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", clips["full"], "-c", "copy", "-f", "matroska", "-"], stdout=out, check=True)
-    q = burnin.quick(path, 0, 120.0)
+    q, cues = in_lid("""
+cues = []
+for path in ARGS[1:]:
+    sm = burnin.Sampler(path)
+    cues.append(sm.no_cues(120.0))
+    sm.close()
+out([burnin.quick(ARGS[0], 0, 120.0), cues])""", path, clips["full"], clips["offset"]["mp4"], clips["offset"]["ts"])
     assert (q["result"], q["no_cues"], q["windows"], q["speech_frames"]) == ("unsure", True, 0, 0), q
-    for path in (clips["full"], clips["offset"]["mp4"], clips["offset"]["ts"]):
-        sm = burnin.Sampler(path)
-        assert sm.no_cues(120.0) is False
-        sm.close()
+    assert cues == [False] * 3
 
 
-def test_quick_adds_the_windows_between_and_is_unsure_without_speech(clips, fake, monkeypatch):
+def test_quick_adds_the_windows_between_and_is_unsure_without_speech(clips):
     """In a 20-minute file whose speech lies only between the first 10 windows, the 9 windows between find it. A file
     with one burst of speech has under MIN_SPEECH_FRAMES speech keyframes after both rounds: it is unsure."""
-    q = burnin.quick(clips["mid"], 0, 1200.0)
-    assert (q["result"], q["windows"]) == ("clean", 19) and q["speech_frames"] == 12, q
-    rounds = []
-    sample = burnin.sample
-    monkeypatch.setattr(burnin, "sample", lambda *a: rounds.append(1) or sample(*a))
-    q = burnin.quick(clips["burst"], 0, 120.0)
-    assert q["result"] == "unsure" and q["speech_frames"] == 3 and len(rounds) == 2, (q, rounds)
-    assert burnin.quick(clips["burst"], 0, 0)["result"] == "unsure"   # no duration, no windows
+    mid, q, rounds, none = in_lid("""
+mid, rounds, sample = burnin.quick(ARGS[0], 0, 1200.0), [], burnin.sample
+burnin.sample = lambda *a: rounds.append(1) or sample(*a)
+q = burnin.quick(ARGS[1], 0, 120.0)
+out([mid, q, len(rounds), burnin.quick(ARGS[1], 0, 0)["result"]])""", clips["mid"], clips["burst"])
+    assert (mid["result"], mid["windows"]) == ("clean", 19) and mid["speech_frames"] == 12, mid
+    assert q["result"] == "unsure" and q["speech_frames"] == 3 and rounds == 2, (q, rounds)
+    assert none == "unsure"   # no duration, no windows
 
 
-def test_the_recognizers_read_every_letter_and_the_spaces(clips, tmp_path):
+def test_the_recognizers_read_every_letter_and_the_spaces(tmp_path):
     """The detector's box holds a shrunk core of the line. The first and last letters and the tails of j and y sit
     outside it, so the crop grows the box first. The English recognizer's space reads as a space."""
     font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     if not os.path.exists(font):
         pytest.skip("no DejaVu font")
-    import av
+    lid_install()
     text, png = "In the middle of the year just until", str(tmp_path / "line.png")
     amg.ffmpeg(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x304050:size=960x544:d=1", "-vf",
                 f"drawtext=fontfile={font}:text='{text}':fontsize=28:fontcolor=white:borderw=2:x=(w-tw)/2:y=h-60", "-frames:v", "1", png], check=True)
-    with av.open(png) as c:
-        rgb = next(c.decode(video=0)).to_ndarray(format="rgb24")
-    ocr = burnin.Ocr(MODEL_DIR)
-    (box,) = ocr.boxes(rgb)
-    assert [ocr.read(rgb, box, m)[0] for m in ("en", "ch")] == [text, text]
+    got = in_lid("""
+import av
+with av.open(ARGS[0]) as c:
+    rgb = next(c.decode(video=0)).to_ndarray(format="rgb24")
+ocr = burnin.Ocr(MODELS)
+boxes = ocr.boxes(rgb)
+out([len(boxes)] + [ocr.read(rgb, boxes[0], m)[0] for m in ("en", "ch")])""", png)
+    assert got == [1, text, text]
 
 
-def test_the_second_pass_takes_frames_between_the_keyframes(clips, fake, monkeypatch):
+def test_the_second_pass_takes_frames_between_the_keyframes(clips):
     """The first pass takes keyframes, here one each second. The second pass takes frames that are no keyframe, so
     the two passes share no frame. It still finds N of each kind."""
-    seen, analyse = [], burnin.analyse
-    monkeypatch.setattr(burnin, "analyse", lambda frames, W, H: seen.append([f["at"] for f in frames]) or analyse(frames, W, H))
-    first = run_full(clips["full"])
-    second = run_full(clips["full"], second=True)
-    one, two = seen
+    one, two, first, second = in_lid("""
+seen, analyse = [], burnin.analyse
+burnin.analyse = lambda frames, W, H: seen.append([f["at"] for f in frames]) or analyse(frames, W, H)
+first, second = run_full(ARGS[0]), run_full(ARGS[0], second=True)
+out([*seen, first, second])""", clips["full"])
     assert len(set(one)) == len(set(two)) == 24 and not set(one) & set(two), (one, two)
     assert all(t == int(t) for t in one) and not any(t == int(t) for t in two), (one, two)
     assert (first["label"], second["label"], second["second"]) == ("full", "full", True)
 
 
-def test_full_yields_while_another_hearing_waits(clips, fake, tmp_path):
+def test_full_yields_while_another_hearing_waits(clips, tmp_path):
     """A hearing that waits holds the gate file. The sampling asks after every 10 frames, stops, and answers yielded."""
     gate = str(tmp_path / "lid.turn.gate")
     with open(gate, "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        r = run_full(clips["full"], gate=gate)
+        r = in_lid("out(run_full(ARGS[0], gate=ARGS[1]))", clips["full"], gate)
     assert r["yielded"] and set(r) == {"yielded", "took"}
 
 
-def test_a_file_whose_keyframes_do_not_decode_fails_the_check(clips, fake, monkeypatch):
-    monkeypatch.setattr(burnin.Sampler, "decode", lambda self, p, rgb: None)
-    with pytest.raises(RuntimeError, match="no keyframe decoded"):
-        run_full(clips["full"])
+FAILS = """
+try:
+    out(burnin.full(ARGS[0], 0, 120.0, model_dir=ARGS[1]))
+except Exception as ex:
+    out(f"{type(ex).__name__}: {ex}")
+"""   # the error that full() of a clip raises, with the models in ARGS[1]
 
 
-def test_a_missing_model_fails_the_check(clips, fake, tmp_path):
-    shutil.copytree(os.path.join(MODEL_DIR, burnin.MODEL_SUB), tmp_path / burnin.MODEL_SUB)
+def test_a_file_whose_keyframes_do_not_decode_fails_the_check(clips):
+    got = in_lid("burnin.Sampler.decode = lambda self, p, rgb: None\n" + FAILS, clips["full"], lid_install()[1])
+    assert got == "RuntimeError: no keyframe decoded", got
+
+
+def test_a_missing_model_fails_the_check(clips, tmp_path):
+    shutil.copytree(os.path.join(lid_install()[1], burnin.MODEL_SUB), tmp_path / burnin.MODEL_SUB)
     os.remove(tmp_path / burnin.MODEL_SUB / os.path.basename(burnin.MODELS["en"][0]))
     assert burnin.ready(str(tmp_path))[0] is False
-    with pytest.raises(Exception):
-        burnin.full(clips["full"], 0, 120.0, model_dir=str(tmp_path))
+    got = in_lid(FAILS, clips["full"], tmp_path)
+    assert isinstance(got, str) and "en_PP-OCRv3_rec_infer.onnx" in got, got
 
 
 KOREAN = ["어디 가는 거야 정말", "나도 잘 모르겠어", "지금 당장 여기서 나가", "그건 내 잘못이 아니야", "우리 다시 만날 수 있을까",
@@ -985,29 +1056,13 @@ def lines_clip(folder, name, texts, style="", post="", signs=()):
 
 PIXELS = ",scale=213:120,scale=640:360:flags=neighbor"   # an English line at this size defeats the Chinese recognizer
 UNREAD = (False, None, "other")   # lines in a script the recognizers lack
-# full() of a clip in the venv of a language detection install, with the made-up speech of every CYCLE and N at 12, as
-# the fake fixture sets them. It runs once more with the Korean reads taken away, as the check read before them.
-BOTH = f"""
-import json, sys
-sys.path.insert(0, sys.argv[1])
-from arr_media_guard import burnin, lid
-burnin.N = 12
-lid.speech = lambda *a, **k: {{"spans": [[k * {CYCLE} + {ON}, k * {CYCLE} + {OFF}] for k in range(15)], "cached": True}}
-got = burnin.full(sys.argv[2], 0, 120.0, model_dir=sys.argv[3])
+# full() of a clip, then once more with the Korean reads taken away, as the check read before them
+BOTH = """
+got = run_full(ARGS[0])
 read = burnin.Ocr.read
 burnin.Ocr.read = lambda self, rgb, box, model="ch": ("", 0.0) if model == "kor" else read(self, rgb, box, model)
-print(json.dumps([got, burnin.full(sys.argv[2], 0, 120.0, model_dir=sys.argv[3])]))
+out([got, run_full(ARGS[0])])
 """
-
-
-def lid_install():
-    """(Python, model folder) of the language detection install that ARR_LID_DIR names. The text models are in its
-    models folder, as in an install, or in ARR_LID_MODEL_DIR. The test skips without them."""
-    lid_dir = os.environ.get("ARR_LID_DIR", "/opt/arr-media-guard-lid")
-    py, models = os.path.join(lid_dir, "venv", "bin", "python"), os.environ.get("ARR_LID_MODEL_DIR", os.path.join(lid_dir, "models"))
-    if shutil.which("ffmpeg") is None or not os.path.exists(py) or not burnin.ready(models)[0]:
-        pytest.skip("needs ffmpeg, and a language detection install with the text models, see ARR_LID_DIR")
-    return py, models
 
 
 @pytest.mark.parametrize("name, texts, style, post, signs, want, before", [
@@ -1027,11 +1082,8 @@ def test_korean_lines_name_korean_and_other_lines_keep_their_verdict(tmp_path, n
     Korean, also with a clean Latin sign that the Chinese recognizer reads, which named no language before. Thai,
     Arabic, Hebrew, English that the Chinese recognizer fails and noise boxes keep the verdict they had before. libass
     draws each script with a font that fontconfig finds for it."""
-    py, models = lid_install()
-    path = lines_clip(str(tmp_path), name, texts, style, post, signs)
-    r = subprocess.run([py, "-c", BOTH, FILES, path, models], capture_output=True, text=True, timeout=600)
-    assert r.returncode == 0, r.stderr[-2000:]
-    got, old = json.loads(r.stdout.splitlines()[-1])
+    lid_install()
+    got, old = in_lid(BOTH, lines_clip(str(tmp_path), name, texts, style, post, signs))
     assert got["label"] == old["label"] and got["lines"] == old["lines"] >= 4, (got, old)
     if want:
         assert ((got["english"], got["text_lang"], got["script"]), (old["english"], old["text_lang"], old["script"])) == (want, before), (got, old)
@@ -1041,50 +1093,107 @@ def test_korean_lines_name_korean_and_other_lines_keep_their_verdict(tmp_path, n
         assert got["text_lang"] != "kor", got
 
 
+# Each line has its own count of letters, so no two widths match and the overlay rule keeps them. The Chinese
+# recognizer keeps the kana の and drops most other kana.
+JAPANESE = ["私の家", "あの人の名前", "これは僕の仕事だ", "東京の駅で何があったの", "君の言葉を信じていいのか", "本当の気持ちを言ってくれ",
+            "彼女の写真をどこで見つけたの", "今日の夜は私の家に来て", "それは誰の責任でもない", "この町の外には何もない", "夢の中で母の声を聞いた",
+            "あなたの話はもう聞きたくないの"]
+KANJI = ["監督 山田", "脚本 佐藤花子", "音楽 鈴木一郎太", "撮影監督 高橋健二", "美術監督 田中誠一郎", "編集 伊藤明美 録音 渡辺大",
+         "製作 東京映画社 配給 大阪劇場", "原作 中村真理子 企画 小林正樹", "主題歌 山本一郎 作詞 加藤恵美", "制作協力 京都動画 音響監督 吉田",
+         "色彩設計 松本千尋 撮影 井上和彦 編集", "総作画監督 木村大輔 美術設定 林健太郎"]   # Japanese credits in kanji alone
+SIMPLIFIED = ["别担心", "你饿了吗", "那我们吃饭吧", "现在马上离开这里", "我真的不知道怎么办", "这件事根本不是我的错", "我们以后还会再见面吗",
+              "请你现在就把那扇门关上", "告诉我车站到底发生了什么", "对不起我今天早上又迟到了", "根本没有人愿意听我说这些话",
+              "你到底要去哪里为什么不告诉我"]
+TRADITIONAL = ["別擔心", "你餓了嗎", "那我們吃飯吧", "現在馬上離開這裡", "我真的不知道怎麼辦", "這件事根本不是我的錯", "我們以後還會再見面嗎",
+               "請你現在就把那扇門關上", "告訴我車站到底發生了什麼", "對不起我今天早上又遲到了", "根本沒有人願意聽我說這些話",
+               "你到底要去哪裡為什麼不告訴我"]
+DIGITS = ["1 2 3", "10 20 30", "100 200 300", "1000 2000 3000", "4 8 15 16 23 42 108", "00 11 22 33 44 55 66", "3 14 15 92 65 35 89 79 32",
+          "271 828 182 845 904 523 536", "12 34", "7 77 777 7777 77777", "98 76 54 32 10 98 76 54 32 10", "5 55 555"]   # lines read with no letters
+PLATE = [(4, "102室84944"), (11, "102室84944")]   # a number plate in the top band, one Han letter among digits
+# full() of a clip, and language() of its frames once more with cjk_letters and cjk_lines at 0: every line read at
+# rec_conf adds its Han and kana letters.
+CJK_BOTH = """
+got = {}
+language = burnin.language
+burnin.language = lambda ocr, frames: got.update(ocr=ocr, frames=frames) or language(ocr, frames)
+v = run_full(ARGS[0])
+burnin.LIMITS.update(cjk_letters=0, cjk_lines=0)
+out([v, language(got["ocr"], got["frames"])])
+"""
+
+
+@pytest.mark.parametrize("name, texts, signs, want, every", [
+    ("japanese", JAPANESE, (), (False, "jpn", "cjk"), (False, "jpn", "cjk")),
+    ("japanese-kanji", KANJI, (), (False, "chi", "cjk"), (False, "chi", "cjk")),
+    ("simplified", SIMPLIFIED, (), (False, "chi", "cjk"), (False, "chi", "cjk")),
+    ("traditional", TRADITIONAL, (), (False, "chi", "cjk"), (False, "chi", "cjk")),
+    ("plate", DIGITS, PLATE, (None, None, None), (False, "chi", "cjk")),
+    ("korean-plate", KOREAN, PLATE, (False, "kor", "cjk"), (False, "kor", "cjk")),
+])
+def test_han_and_kana_lines_name_their_language(tmp_path, name, texts, signs, want, every):
+    """Made-up burn-ins in Simplified and Traditional Chinese name Chinese. The Chinese recognizer keeps the kana の,
+    so Japanese text names Japanese. Japanese credits in kanji alone name Chinese. A number plate with one Han letter
+    beside lines of digits names no language. It named Chinese in 2.26.0, as it does when every line counts. Beside
+    Korean lines the plate names nothing either way."""
+    lid_install()
+    got, old = in_lid(CJK_BOTH, lines_clip(str(tmp_path), name, texts, "Fontsize=26", signs=signs))
+    assert got["label"] == "full" and got["lines"] >= 4, got
+    assert ((got["english"], got["text_lang"], got["script"]), (old["english"], old["text_lang"], old["script"])) == (want, every), (got, old)
+
+
 @pytest.mark.parametrize("ext", ["ts", "mp4", "mkv"])
-def test_a_file_that_starts_late_runs_on_its_own_clock(clips, fake, ext):
+def test_a_file_that_starts_late_runs_on_its_own_clock(clips, ext):
     """A file whose times start at 100 s, as a TS recording or a remux that kept its times. The keyframe times run
     from the file's start, as the speech times do, so the checks see the burned lines."""
-    import av
-    path = clips["offset"][ext]
-    with av.open(path) as c:
-        assert c.start_time / 1e6 >= 99.9
-    assert burnin.quick(path, 0, 120.0)["result"] == "flagged"
-    r = run_full(path)
+    start, q, r, key, frame = in_lid("""
+import av
+with av.open(ARGS[0]) as c:
+    start = c.start_time / 1e6
+q, r, sm = burnin.quick(ARGS[0], 0, 120.0), run_full(ARGS[0]), burnin.Sampler(ARGS[0])
+key, frame = sm.keyframe(30.5)[0], sm.frame_at(30.5)[0]
+sm.close()
+out([start, q["result"], r, key, frame])""", clips["offset"][ext])
+    assert start >= 99.9 and q == "flagged"
     assert (r["label"], r["speech_frames"]) == ("full", 12), r
-    sm = burnin.Sampler(path)
-    assert 29.9 < sm.keyframe(30.5)[0] < 31.2 and 30.5 <= sm.frame_at(30.5)[0] < 31.2   # a TS seek lands on the next keyframe
-    sm.close()
+    assert 29.9 < key < 31.2 and 30.5 <= frame < 31.2   # a TS seek lands on the next keyframe
 
 
 def test_the_keyframe_read_skips_the_packets_before_a_keyframe(clips):
     """A TS file has no index, so a seek lands on any packet. keyframe() reads on to the next keyframe."""
-    sm = burnin.Sampler(clips["offset"]["ts"])
-    got = [sm.keyframe(t)[0] for t in (2.5, 7.3, 13.9, 44.4)]
-    sm.close()
+    got = in_lid("""
+sm = burnin.Sampler(ARGS[0])
+got = [sm.keyframe(t)[0] for t in (2.5, 7.3, 13.9, 44.4)]
+sm.close()
+out(got)""", clips["offset"]["ts"])
     assert len({round(k % 1, 3) for k in got}) == 1 and all(t - 1 <= k <= t + 1.1 for k, t in zip(got, (2.5, 7.3, 13.9, 44.4))), got
 
 
-def test_the_video_is_the_first_stream_that_is_no_cover(clips, tmp_path, monkeypatch):
+def test_the_video_is_the_first_stream_that_is_no_cover(tmp_path):
     """Cover art comes as a video stream marked attached_pic, and it may come first. A file with no other video
     fails."""
-    import av
-    stream = lambda disposition, width: type("V", (), {"disposition": disposition, "codec_context": type("C", (), {"width": width, "height": 360, "color_trc": 1,
-                                                                                                                 "name": "h264"})()})()
-    cover, video = stream(av.stream.Disposition.attached_pic, 200), stream(av.stream.Disposition.default, 640)
-    box_ = type("Box", (), {"start_time": None, "close": lambda self: None})()
-    box_.streams = type("S", (), {"video": [cover, video]})()
-    monkeypatch.setattr(av, "open", lambda path, **kw: box_)
-    sm = burnin.Sampler("cover.mp4")
-    assert (sm.v, sm.size, sm.start, sm.hdr) == (video, (640, 352), 0.0, False)
-    box_.streams.video = [cover]
-    with pytest.raises(ValueError, match="no video"):
-        burnin.Sampler("cover.mp4")
-    monkeypatch.undo()
+    lid_install()
     audio = str(tmp_path / "audio.mka")
     amg.ffmpeg(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=5", audio], check=True)
-    with pytest.raises(ValueError, match="no video"):
-        burnin.Sampler(audio)
+    got = in_lid("""
+import av
+stream = lambda disposition, width: type("V", (), {"disposition": disposition, "codec_context": type("C", (), {"width": width, "height": 360, "color_trc": 1,
+                                                                                                             "name": "h264"})()})()
+cover, video = stream(av.stream.Disposition.attached_pic, 200), stream(av.stream.Disposition.default, 640)
+box_ = type("Box", (), {"start_time": None, "close": lambda self: None})()
+box_.streams = type("S", (), {"video": [cover, video]})()
+real, av.open = av.open, lambda path, **kw: box_
+sm = burnin.Sampler("cover.mp4")
+got = [sm.v is video, sm.size, sm.start, sm.hdr]
+box_.streams.video = [cover]
+for path in ("cover.mp4", ARGS[0]):
+    try:
+        burnin.Sampler(path)
+        got.append(None)
+    except ValueError as ex:
+        got.append(str(ex))
+    av.open = real
+out(got)""", audio)
+    assert got == [True, [640, 352], 0.0, False, "the file has no video stream", "the file has no video stream"], got
 
 
 def test_the_video_is_never_a_still_image_track_before_it(monkeypatch):
@@ -1182,29 +1291,32 @@ def test_a_tag_that_is_not_utf8_opens(tmp_path):
 def test_method_b_needs_enough_strokes_with_dark_on_both_sides():
     """Bright strokes 2 pixels wide with dark pixels on both sides make a line, at 8 strokes a row or more. 7 strokes
     are too few. Strokes with a mid-grey edge on one side are no subtitle."""
-    np = pytest.importorskip("numpy")
+    twelve, eight, seven, grey = in_lid("""
+def frame(n, edge=None):
+    Y = np.full((360, 480), 20, np.uint8)
+    for i in range(n):
+        x = 240 - 6 * n + 12 * i
+        Y[300:313, x:x + 2] = 230
+        if edge:
+            Y[300:313, x + 2:x + 5] = edge
+    return Y
+out([burnin.method_b_lines(frame(n, edge)) for n, edge in ((12, None), (8, None), (7, None), (12, 145))])""")
+    assert len(twelve["bot"]) == 1 and twelve["top"] == []
+    assert len(eight["bot"]) == 1 and seven["bot"] == []
+    assert grey["bot"] == []   # 145 is within 90 of the stroke's 230
 
-    def frame(n, edge=None):
-        Y = np.full((360, 480), 20, np.uint8)
-        for i in range(n):
-            x = 240 - 6 * n + 12 * i
-            Y[300:313, x:x + 2] = 230
-            if edge:
-                Y[300:313, x + 2:x + 5] = edge
-        return Y
-    assert len(burnin.method_b_lines(frame(12))["bot"]) == 1 and burnin.method_b_lines(frame(12))["top"] == []
-    assert len(burnin.method_b_lines(frame(8))["bot"]) == 1 and burnin.method_b_lines(frame(7))["bot"] == []
-    assert burnin.method_b_lines(frame(12, edge=145))["bot"] == []   # 145 is within 90 of the stroke's 230
 
-
-def test_a_window_ends_where_its_audio_ends(monkeypatch):
+def test_a_window_ends_where_its_audio_ends():
     """A window past the end of the audio holds less audio than asked. Its speech and its silence end where the
     audio ends, so no silence keyframe lands after it."""
-    np = pytest.importorskip("numpy")
-    vad = lambda a: (np.abs(a.reshape(-1, 512)).max(axis=1) > 0.1).astype(np.float32)
-    tone = lambda a, b: (np.sin(np.arange(int(a * 16000), int(b * 16000)) * 0.17) * 16000).astype(np.int16)
-    quiet = lambda a, b: np.zeros(int((b - a) * 16000), np.int16)
-    monkeypatch.setattr(burnin.lid, "extract", lambda path, idx, a, secs: np.concatenate([tone(0, 6.016), quiet(6.016, 10)]).tobytes())
-    assert burnin.hear_window("f.mkv", 0, 100.0, 130.0, vad) == ([[100.0, 106.016]], [(106.016, 110.0)])
-    monkeypatch.setattr(burnin.lid, "extract", lambda path, idx, a, secs: np.concatenate([quiet(0, 4), tone(4, 10)]).tobytes())
-    assert burnin.hear_window("f.mkv", 0, 100.0, 130.0, vad) == ([[104.0, 110.0]], [(100.0, 104.0)])   # Silero frames end at 110.016
+    got = in_lid("""
+vad = lambda a: (np.abs(a.reshape(-1, 512)).max(axis=1) > 0.1).astype(np.float32)
+tone = lambda a, b: (np.sin(np.arange(int(a * 16000), int(b * 16000)) * 0.17) * 16000).astype(np.int16)
+quiet = lambda a, b: np.zeros(int((b - a) * 16000), np.int16)
+got = []
+for pcm in (np.concatenate([tone(0, 6.016), quiet(6.016, 10)]), np.concatenate([quiet(0, 4), tone(4, 10)])):
+    lid.extract = lambda path, idx, a, secs, pcm=pcm: pcm.tobytes()
+    got.append(burnin.hear_window("f.mkv", 0, 100.0, 130.0, vad))
+out(got)""")
+    assert got[0] == [[[100.0, 106.016]], [[106.016, 110.0]]], got
+    assert got[1] == [[[104.0, 110.0]], [[100.0, 104.0]]], got   # Silero frames end at 110.016
