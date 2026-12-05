@@ -24099,7 +24099,8 @@ def test_sigterm_puts_every_running_background_job_back(pool, monkeypatch, setti
 
 def test_drop_queued_while_backfill_jobs_run_ends_each_once(pool, monkeypatch, settings):
     """--drop-queued runs while three jobs a backfill queued run. Each ends once, none goes back to the queue, and the
-    job that waited is gone."""
+    job that waited is gone. Each job runs until the drop, so the drop finds three jobs claimed and one queued. A wait
+    of 0.3 s failed on a loaded host. Two jobs ended before the drop, so it counted 2."""
     settings(background_workers=3)
     names = background_jobs(4)
     for n in names:
@@ -24110,7 +24111,9 @@ def test_drop_queued_while_backfill_jobs_run_ends_each_once(pool, monkeypatch, s
             real_wait(0.02)
         if name == names[0]:
             trace("dropped", n=hook.drop_backfill())
-        real_wait(0.3)
+        end = time.perf_counter() + WHOLE_RUN
+        while not traced("dropped") and time.perf_counter() < end:
+            real_wait(0.02)
     fake_background(monkeypatch, body)
     run_worker()
     assert [r["n"] for r in traced("dropped")] == [4] and sorted(n for n, _, _ in runs()) == sorted(names[:3])
