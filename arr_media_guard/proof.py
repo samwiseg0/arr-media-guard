@@ -21,8 +21,10 @@ LEAD_LOSS = 0.1           # seconds of the original an audio stream may lose at 
 JUNK_HEADERS = (b"RIFF",)  # a stray container header that an audio stream may hold as a packet of its own
 JUNK_HEADER_MAX = 128     # bytes such a header packet holds at most
 CHUNK_MAX = 0.6           # seconds from the start of an AVI MP3 stream that opens with junk to the first packet ffmpeg times by
-                          # its bytes, at most, see prove(). That packet opens the second chunk. The measured files have it at
-                          # 0.518 and 0.526 s, and the bound adds 0.072 s, three MP3 frames at 8 kHz.
+                          # its bytes, at most, see prove(). That packet opens the second chunk. When ffmpeg reads a chunk in
+                          # blocks of the header's sample size, it is the first packet that starts a block. The measured files
+                          # have it at 0.518 and 0.526 s, or at 0.096 s in blocks of 384 bytes. The bound adds 0.072 s, three
+                          # MP3 frames at 8 kHz.
 JUNK_TIME_MAX = 0.2       # seconds of junk before the first frame of such a stream, its bytes over the header's bytes a
                           # second, at most, see prove(). The owner picked 0.2 s on 2026-11-25. The measured files have
                           # 0.1 s or less.
@@ -769,17 +771,22 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
     mkvmerge may instead trim that fragment. A smaller first MP3 or MP2 packet passes when every other packet matches
     and the second packet keeps its time.
     The entry names both sizes in trimmed_first. The stream may also lose its cut last frame then, when the new packet
-    0 is the tail of the old one after junk, see junk_head(). Junk that holds a false frame header makes ffmpeg split
-    the first packets of the original at other places. The first 2 packets of the original then hold the junk and the
-    first one or 2 packets of the new file, see lead_split(). The entry names both counts in trimmed_first.packets.
+    0 is the tail of the old one after junk, see junk_head(). A head of zeros or a stray header is junk also when the
+    stream keeps its packet count. A head of other bytes then keeps the rule of a trimmed frame. Junk that holds a false
+    frame header makes ffmpeg split the first packets of the original at other places. The first 2 packets of the
+    original then hold the junk and the first one or 2 packets of the new file, see lead_split(). The entry names both
+    counts in trimmed_first.packets.
     mkvmerge plays the junk as a delay of its bytes. In an AVI whose audio header has a sample size, the stream may then
     start at the junk's size over the header's bytes a second, within TIME_SLACK, when that time is JUNK_TIME_MAX at
-    most. The first packet after the head that ffmpeg times by its bytes, the first of the second chunk, must then come
-    within CHUNK_MAX of the start and keep its time in the new file within TIME_SLACK. The entry names the start and
-    that packet in byte_time. Junk that is the tail of a cut frame passes only so. Junk that lasts more than
-    JUNK_TIME_MAX at that rate refuses, and the entry names its time in trimmed_first.junk_time. The new file may also
-    hold one packet more, the sample an MP4's edit list cuts off. A read with -ignore_editlist must then match it, see
-    edit_list_sample(), and the entry names it in edit_list. The time check leaves that one packet out. When src and
+    most. The first packet after the head that ffmpeg times by its bytes must then come within CHUNK_MAX of the start
+    and keep its time in the new file within TIME_SLACK. That packet opens the second chunk, or a block of the header's
+    sample size when ffmpeg reads the chunk in such blocks. The entry names the start and that packet in byte_time.
+    Junk that is the tail of a cut frame passes only so. Zeros and a header that fail that start keep the check of the
+    first packet after the head against ffmpeg's time. The new file must then still hold the first packet that ffmpeg
+    times by its bytes at its time, when there is one. Junk that lasts more than JUNK_TIME_MAX at that rate refuses,
+    and the entry names its time in trimmed_first.junk_time. The new file may also hold one packet more, the sample an
+    MP4's edit list cuts off. A read with -ignore_editlist must then match it, see edit_list_sample(), and the entry
+    names it in edit_list. The time check leaves that one packet out. When src and
     tmp are both Matroska, the times and ends of every stream are the ones its blocks store or RFC 9559 defines, see
     stored_places() (docs/design.md, "Frame times"). ffmpeg's read moves a time that a file stores lower than the
     time before it in the file, and it estimates the times of the frames of a lace. A walk of the blocks reads
@@ -1016,11 +1023,14 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
             why, bad = (f"stream {name} (hevc) holds its Dolby Vision RPUs in another way than mkvmerge moves them: {dv[0]}", s["index"]) \
                 if dv[0] else (None, None)
         elif s["codec_name"] in ("mp3", "mp2") and y["count"] > 1 and x["digest"] != y["digest"] and (split := lead_split(x, y)) and \
-                split[3] > split[4] and ((trim := split[:3] == (1, 1, 0)) or
-                                         (junk := junk_head(src, tmp, s["index"], t["index"], f, timeout, split[0], y["sizes"][:split[1]]))):
-            kx, ky, d, hx, hy = split   # trim: a trimmed cut first frame, else junk before the first frame
+                split[3] > split[4] and ((junk := junk_head(src, tmp, s["index"], t["index"], f, timeout, split[0], y["sizes"][:split[1]])) or
+                                         split[:3] == (1, 1, 0)):
+            kx, ky, d, hx, hy = split
+            trim = split[:3] == (1, 1, 0) and junk not in ("zero", "header")   # a trimmed cut first frame, else junk before the first frame
             proof[-1].update(trimmed_first={"pts": x.get("first_pts"), "size": [hx, hy], **({"packets": [kx, ky]} if kx > 1 else {})})
-            on_bytes = False   # the stream starts at the time of the junk's bytes
+            # on_bytes: the stream starts at the time of the junk's bytes. timed: ffmpeg times packet k by its bytes, and
+            # held: the new file holds it at that time.
+            on_bytes = timed = held = False
             if not trim:   # junk before the first frame, and a cut last frame mkvmerge drops when d is 1
                 proof[-1]["trimmed_first"]["junk"] = junk
                 if d:
@@ -1028,9 +1038,10 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
                     xt = xt[:-1]
                 if byte_rate and xt and xt[0] is not None:
                     # mkvmerge 102 plays the junk as a delay of its bytes, and each kept frame at the time of its bytes.
-                    # ffmpeg times the packets of the chunk of packet 0 a frame apart, so their times leave the junk out.
-                    # It times packet k, the first of the next chunk, by its bytes. Packet k must come within CHUNK_MAX
-                    # of the start and keep its time in the new file, so only the frames of the first chunk move. The
+                    # ffmpeg times packet k by its bytes. Packet k is the first of the next chunk, or the first that starts
+                    # a block when ffmpeg reads the chunk in blocks of the header's sample size. ffmpeg times the packets
+                    # before packet k a frame apart, so their times leave the junk out. Packet k must come within
+                    # CHUNK_MAX of the start and keep its time in the new file, so only the frames before it move. The
                     # search starts after the head, and packet k of the original is packet j of the new file.
                     at = xt[0] + (hx - hy) / byte_rate
                     proof[-1]["byte_time"] = {"at": round(at, 3), "ffmpeg": round(xs, 3), "rate": round(byte_rate, 3)}
@@ -1038,29 +1049,35 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
                     while k < last and xt[k] is not None and xt[k] - xt[0] <= CHUNK_MAX and abs(us(xt[k] - xt[0] - n / byte_rate)) > us(TIME_SLACK):
                         n, k = n + x["sizes"][k], k + 1
                     j = k - kx + ky
+                    timed = k < last and xt[k] is not None and xt[k] - xt[0] <= CHUNK_MAX
+                    held = timed and yt[j] is not None and abs(us((yt[j] - vb) - (xt[k] - va))) <= us(TIME_SLACK)
                     # A header that counts bytes means one frame size, so a last packet under packet 0 of the new file is cut.
-                    if on_bytes := k < last and None not in (xt[k], yt[j]) and xt[k] - xt[0] <= CHUNK_MAX and (not d or x["last"] < y["first"]) and \
-                            us((hx - hy) / byte_rate) <= us(JUNK_TIME_MAX) and \
-                            abs(us((y["start"] - vb) - (at - va))) <= us(TIME_SLACK) and abs(us((yt[j] - vb) - (xt[k] - va))) <= us(TIME_SLACK):
+                    if on_bytes := held and (not d or x["last"] < y["first"]) and us((hx - hy) / byte_rate) <= us(JUNK_TIME_MAX) and \
+                            abs(us((y["start"] - vb) - (at - va))) <= us(TIME_SLACK):
                         xs = at
                         proof[-1]["start"][0] = round(xs - va, 3)
                         proof[-1]["byte_time"]["chunk"] = {"packet": k, "pts": [round(xt[k] - va, 3), round(yt[j] - vb, 3)]}
-            # The tail of a cut frame passes only at the time of its bytes. Other junk keeps the check of the first packet
-            # after the head against ffmpeg's time. When mkvmerge times the stream from the first frame it keeps, junk
-            # moves every later packet and packet 0 still starts at its time. Junk over JUNK_TIME_MAX refuses with its
-            # time, which the row holds in trimmed_first.junk_time.
+            # The tail of a cut frame passes only at the time of its bytes. Zeros and a header keep the check of the first
+            # packet after the head against ffmpeg's time. A new file that starts at ffmpeg's start can play every frame
+            # from packet k on early by the time of the junk, and that packet still keeps its time. So packet k must also
+            # keep its time when ffmpeg times it by its bytes. Junk over JUNK_TIME_MAX refuses with its time, which the
+            # row holds in trimmed_first.junk_time. The refusal names the head that the new file lost.
+            head = "a trimmed first frame" if trim else {"zero": f"{hx - hy} zero bytes", "header": f"a header of {hx - hy} bytes",
+                                                        "cut": f"{hx - hy} bytes of a cut frame"}[junk] + " before its first frame"
             late = us((hx - hy) / byte_rate) if byte_rate and not trim else 0   # the junk at the header's rate
             if late > us(JUNK_TIME_MAX):   # the text rounds up to the ms, so it never shows the cap itself
                 proof[-1]["trimmed_first"]["junk_time"] = late / 1e6
                 why = f"the audio starts with {-(-late // 1000) / 1000:g} s of unreadable data, more than the {JUNK_TIME_MAX:g} s AMG converts"
             elif not trim and junk == "cut" and not on_bytes:
-                why = (f"stream {name} ({s['codec_name']}) lost {hx - hy} bytes of a cut frame before its first frame, "
-                       f"and does not start at the time of those bytes")
+                why = f"stream {name} ({s['codec_name']}) lost {head}, and does not start at the time of those bytes"
             elif not on_bytes and None in (xt[kx:kx + 1] or [None]) + (yt[ky:ky + 1] or [None]):   # packet kx of the original, after its head
-                why = f"stream {name} ({s['codec_name']}) lost a trimmed first frame, and its {('second', 'third')[kx - 1]} packet has no time"
+                why = f"stream {name} ({s['codec_name']}) lost {head}, and its {('second', 'third')[kx - 1]} packet has no time"
             elif not on_bytes and abs((xt[kx] - va) - (yt[ky] - vb)) > sync:
-                why = (f"stream {name} ({s['codec_name']}) lost a trimmed first frame, and its {('second', 'third')[kx - 1]} packet moved "
+                why = (f"stream {name} ({s['codec_name']}) lost {head}, and its {('second', 'third')[kx - 1]} packet moved "
                        f"{((yt[ky] - vb) - (xt[kx] - va)) * 1000:+.0f} ms")
+            elif timed and not held:
+                why = (f"stream {name} ({s['codec_name']}) lost {head}, and its packet at {xt[k] - va:.3f} s " +
+                       ("has no time in the new file" if yt[j] is None else f"moved {((yt[j] - vb) - (xt[k] - va)) * 1000:+.0f} ms"))
         elif x["count"] != y["count"]:
             why, bad = f"stream {name} ({s['codec_name']}) holds {y['count']} packets in the new file, {x['count']} in the original", s["index"]
             proof[-1]["new_count"] = y["count"]   # the alert of a failed conversion names the packets lost, see skipped_audio()
@@ -1571,7 +1588,8 @@ def junk_head(src, tmp, i, k, bsf, timeout, n, sizes):
     JUNK_HEADERS of at most JUNK_HEADER_MAX bytes, or the tail of a cut frame. Such a tail is shorter than the new
     packet 0, a whole frame, and starts with no frame sync and no stray header. The first audio packet can hold such
     junk in any container, and mkvmerge keeps only the frames after it. The measured files are AVIs. prove() passes
-    the tail of a cut frame only at the time of its bytes. n and the count of sizes come from lead_split()."""
+    the tail of a cut frame only at the time of its bytes. When the stream keeps its packet count, prove() takes only
+    zeros and a stray header as junk. n and the count of sizes come from lead_split()."""
     old, new = packet_data(src, i, bsf[0], n, timeout), packet_data(tmp, k, bsf[1], len(sizes), timeout)
     head, sync = old[:len(old) - len(new)], lambda b: re.match(rb"\xff[\xe0-\xff]", b)
     if not new or not head or not old.endswith(new) or not all(sync(new[sum(sizes[:j]):]) for j in range(len(sizes))):

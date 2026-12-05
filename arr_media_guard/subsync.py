@@ -106,7 +106,11 @@ TIMING = {
     "onset share": 0.2,     # the share of a segment's lines with an onset where it puts them, at least, when onsets agree
     "shown": 0.5,           # two line starts sit this far apart after a move, unless they sat closer. A line shows this
                             # long at least, unless it showed less or the next line starts sooner.
-    "pile": 1.0,            # a line cut more than this short of its move stays, so later lines never pile up behind it
+    "pile": 1.0,            # a line cut more than this short of its move, and more than "pile share" of it, goes back
+                            # to its old start
+    "pile share": 0.5,      # a line cut this share of its move short or less keeps the rest, and lines pile up "shown"
+                            # apart behind the line that held them. A line that goes back sends each line behind it
+                            # back too, see align.apply_order().
     "near gap": 0.1,        # a line that ended this close before the next one keeps the same small gap after a move
     "touch": 0.02,          # a line that ends this little past the next line's start runs up to it. It never counts as
                             # two lines shown at once.

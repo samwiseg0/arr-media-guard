@@ -241,8 +241,9 @@ def outcomes(rec, sync, starts, flags_off=True):
     A plan that failed or that SUBTITLES check left out leaves its own stretches off. A track or sidecar whose garbled
     text a repair rewrites first gets "unknown", as a later run judges its times. A subtitle the whole-file timing
     timed goes to whole_outcome(). A subtitle timed by a reference or by the speech layout takes its fit: steps from
-    subsync.ALERT_ROWS, or when subsync.stepped() shows a jump, and an offset no fix lined up. Any other subtitle goes to
-    window_outcome()."""
+    subsync.ALERT_ROWS, or when subsync.stepped() shows a jump, and an offset no fix lined up. A reference fit whose
+    slices show no step but all sit subsync.MIN_SHIFT or more off on one side is off by their median, as "unfixed".
+    Any other subtitle goes to window_outcome()."""
     rm, out = rec.get("subremux") or {}, {}
     gone = set(rm.get("remove") or ()) | set(rm.get("stripped") or ())
     later = {k for k, g in (rec.get("garbled") or {}).items() if g.get("later")} | {e["name"] for e in rec.get("sidecars") or () if e.get("later")}
@@ -271,6 +272,11 @@ def outcomes(rec, sync, starts, flags_off=True):
             # Slices no ratio explains are "piecewise". The speech layout drops that mark when stepped() reads no jump in
             # them, see subsync.layout_fix(), and such a subtitle stays in time.
             steps = bool(t.get("piecewise")) and (round(max(offsets) - min(offsets), 2) >= subsync.ALERT_ROWS or subsync.stepped(offsets))
+            # Only a reference fit keeps piecewise slices with no step, and a reference is in audio time, see
+            # subsync.reference(). So such slices that all sit MIN_SHIFT or more off on one side put the whole subtitle
+            # off by about their median. Slices with a step keep their own words below.
+            if t.get("piecewise") and (min(offsets) >= subsync.MIN_SHIFT or max(offsets) <= -subsync.MIN_SHIFT):
+                unfixed = round(statistics.median(offsets), 2)
             seen = {"offsets": offsets} if steps else {x: v for x, v in (("unfixed", unfixed), ("would", would)) if v is not None}
             if clock == "layout":
                 seen["layout"] = True
@@ -342,13 +348,17 @@ def flashes(x):
 SEEN_TEXT = ("offsets", "unfixed", "unconfirmed", "would")   # the facts that word a subtitle as a whole
 
 
-def off_facts(k, r, o, dur):
+def off_facts(k, r, o, dur, outs):
     """The facts of the "off" sentence of subtitle k, see report.off_line(), from its outcome o. r is its sync entry and
     dur {"duration": the file's seconds} or {}. A plan that took effect, or stretches that the word check does not read
     as a whole, give what moved, "edges", the stretches that count their lines, and "still", the others. Else the word
-    check's facts word it. "edges" holds the stretches as the outcome has them."""
+    check's facts word it. "edges" holds the stretches as the outcome has them. outs holds every outcome. "ref_off" says
+    that the plan of the reference failed or that SUBTITLES check left it out, so the reference itself is still off.
+    Its slices are in audio time, see subsync.reference(), so the sentence compares with the speech."""
     t, laid = r.get("timing") or {}, (r.get("layout") or {}).get("verdict") == "fit"
-    base = {"code": "off", "track": k, "ref": None if laid else r.get("reference"), "why": t.get("why") or r.get("why")}
+    ref = None if laid else r.get("reference")
+    base = {"code": "off", "track": k, "ref": ref, "why": t.get("why") or r.get("why"),
+            **({"ref_off": True} if (outs.get(ref) or {}).get("written") in ("failed", "check") else {})}
     seen = o.get("seen") or {}
     if took(o) or not set(SEEN_TEXT) & set(seen):
         return {**base, "moved": o["moved"], **({"fix": o["fix"], **dur} if took(o) and o["fix"] else {}),
@@ -384,7 +394,7 @@ def alert_lines(rec, sync, flags_off, plan):
             check.append({"code": "check_times", "track": k, "why": (r.get("timing") or {}).get("why"), "fix": o["fix"], **dur,
                           **({"kept": r["timing"]["kept"]} if (r.get("timing") or {}).get("kept") else {})})
         else:
-            off.append(off_facts(k, r, o, dur))
+            off.append(off_facts(k, r, o, dur, outs))
     nr = [{"code": "not_retimed", "tracks": sorted(redo - said), "result": rm.get("result"), "block": plan.get("block")}] if redo - said else []
     flash = [] if flags_off else [{"code": "check_flash", "track": p, "median": f["median"]} for p, f in sorted((rec.get("flash") or {}).items())]
     return live + off + nr + check + flash

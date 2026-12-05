@@ -150,10 +150,10 @@ The lines after them:
   The *lag* is how late the anchored lines sit, at their median. The *scatter* is how far they spread around the
   timing AMG fitted, and `(live captions)` after it marks live captions. A dry run says `would move`. `not moved` means
   the remux failed, or the subtitle is WebVTT, which AMG never rewrites.
-- A `whole segment` or `fine segment` line names a stretch of lines that sits half a second or more off. It gives the
+- A `whole segment`, `fine segment` or `judge segment` line names a stretch of lines that sits half a second or more off. It gives the
   first and the last anchored line, the anchors, the frame-rate ratio and how far off it sits. It ends with whether it
   `moves` or `stays`, and the rule that decided. `whole` is the first pass over the file, and `fine` the second, which finds short
-  stretches.
+  stretches. `judge` is the third, which tries the stretches that the check of the result fits as one.
 - A `still off` line names lines that sit three quarters of a second or more off after the moves, where and by how much.
 - A `garbled` line names a subtitle with garbled characters and where its right text comes from. It gives the language
   it reads as, how many lines were cut short, and what AMG did, see [Garbled subtitle repair](#garbled-subtitle-repair).
@@ -188,7 +188,8 @@ line against it. An import never does this, because it takes minutes.
    neither do the repeated lines of [roll-up captions](#roll-up-captions).
 3. AMG fits one timing through the anchors. It is a chain of stretches. Each stretch sits off the speech by a steady
    amount, or drifts at a frame-rate ratio. A new stretch starts only at a real change, such as a jump in the middle of
-   the file. A second pass looks for short stretches inside the first ones. When 90 percent of 60 or more anchored
+   the file. A second pass looks for short stretches inside the first ones. A third pass tries each stretch that the check of
+   the result fits as one, where the second pass split it into pieces too small to move. When 90 percent of 60 or more anchored
    lines lie within a second of one drifting line through the file, AMG also tries the ratio of that line, see
    [Drift timing](#drift-timing).
 4. A stretch that sits half a second or more off its speech moves onto it when the evidence is strong enough.

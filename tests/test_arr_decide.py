@@ -279,6 +279,8 @@ def test_the_decision_rules(monkeypatch):
                        "[x] [info] n_samples: 20\n[x] [info] max_volume: -91.0 dB")
     assert got == {"n": 20, "max": -91.0, "errors": 1, "ran": True, "cut": False, "rate": 48000, "ch": 6}, got
     assert decide.parse_sample("[fatal] Stream map '' matches no streams.", 234)["ran"] is False
+    chap = "[matroska,webm @ 0x6339] [error] Chapter end time 2553676000000 before start 2553717000000"   # an inverted chapter, as ffmpeg opens the file
+    assert decide.parse_sample(f"{chap}\n[x] [info] n_samples: 20")["errors"] == 0 and decide.parse_sample(f"{chap} again\n")["errors"] == 1
     assert [decide.channels(x) for x in ("mono", "stereo", "5.1(side)", "7.1", "2.1", "quad", "12 channels", "weird")] == [1, 2, 6, 8, 3, 4, 12, None]
     assert decide.codes("Latvian") == {"lav"} and decide.codes("Irish") == {"gle"} and decide.codes("Maltese") == {"mlt"}
     # a heard language that agrees makes a bare tag certain. One that disagrees wins at HEARD (a Spanish film tagged eng).
@@ -397,6 +399,14 @@ def test_the_decision_rules(monkeypatch):
         "the video check at 16:04 read over 512 MiB and found no frame, with errors on the way, so the file may have no usable index"]
     assert decide.bad_window(dict(empty, noisy=True, cut=True)) == "no video"
     assert decide.parse_window("[mpeg4 @ 0x7] [error] low_delay flag set incorrectly, clearing it\n" + frames(120))["errors"] == 0
+    # libavformat's line for a chapter that ends before it starts is noise from any demuxer, also from avwindow.py. Only
+    # the whole line matches, so damage and another demuxer line still count.
+    chap = "[matroska,webm @ 0x61bb] [error] Chapter end time 2553676000000 before start 2553717000000"
+    for line in (chap, "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] [error] Chapter end time -9 before start -5", "[matroska,webm @ 0x0] [error] Chapter end time 5 before start 9"):
+        assert decide.parse_window(f"{line}\n" + frames(120))["errors"] == 0 and decide.noise(line), line
+    assert decide.parse_window(f"{chap}\n" + frames(120) + "\n[h264 @ 0x2] [error] error while decoding MB 4 12, bytestream 33215")["errors"] == 1
+    for line in (f"{chap} at 1:02", f"x {chap}", "[matroska,webm @ 0x3] [error] Chapter end time unknown", chap.replace("Chapter", "Track")):
+        assert decide.parse_window(frames(120) + f"\n{line}")["errors"] == 1 and not decide.noise(line), line
     unknown = decide.parse_window("[vist#0:0/none @ 0x8] [error] Decoding requested, but no decoder found for: none\n[fatal] Error opening output files", 234)
     assert unknown["nodecoder"] and not unknown["encrypted"] and decide.video_verdict([], [at(unknown, 263), at(unknown, 1316), ok])[0] is None
     enc = decide.parse_window("[matroska,webm @ 0x9] [error] mov FourCC not found encv.\n" + "[vist#0:0/none @ 0x8] [error] Decoding requested, but no "

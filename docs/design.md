@@ -513,9 +513,9 @@ the same certain fault.
 
 The silence line is -80 dB. Digital silence reads about -91 dB, and quiet real audio reads far
 louder. Clean files often log a decode error at the seek point, so a sample fails only when it also
-decodes under 95 percent of its audio. The expected length comes from ffmpeg's own output stream
-line. mkvmerge cannot read ASF or WMV, so there ffprobe alone finds the audio and every fault is a
-doubt.
+decodes under 95 percent of its audio. The line for an inverted chapter is no decode error, see
+"Corrupt video". The expected length comes from ffmpeg's own output stream line. mkvmerge cannot
+read ASF or WMV, so there ffprobe alone finds the audio and every fault is a doubt.
 
 **Where the samples go.** They cover the later of the audio end and the video end. The ends come
 from the DURATION tags mkvmerge wrote for this file, else the container, else ffprobe. A tag another
@@ -572,6 +572,14 @@ It is bad when two frames sit over 1 second apart, or the first frame is over 30
 window with no frame and an error is bad too. A decoder line before the first frame belongs to the
 seek. The h264 `SEI type ... truncated` and mpeg4 `low_delay flag set incorrectly` lines never
 count, because clean files log them too.
+
+**An inverted chapter.** RFC 9559 5.1.7.1.4.4 says a chapter's end must not come before its start. libavformat drops
+such a chapter when it opens the file and logs `[matroska,webm @ 0x..] [error] Chapter end time E before start S`,
+before any frame. Every demuxer logs the same text. A chapter's times hold no frame, so the line is no playback error.
+The windows, the audio samples and the read pass of the whole-file check leave it out, see `decide.CHAPTER`. Only the
+whole line matches, so any other demuxer line still counts. A HandBrake 0.10.2 episode held such a chapter, and up to
+2.26.1 its clean video read as "broken at 3 of 3 places checked". The proof of a remux keeps the line, see
+`proof.bad_lines()`, so a subtitle rewrite of such a file still fails and the file stays as it is.
 
 Each window logs the steps between its frames in `steps`. The check holds the steps of the three windows against
 their median, as the header repair does. See "A variable frame rate" under "Header repair". Here a step of a whole
@@ -682,7 +690,7 @@ there is logged only. In AVI, MPEG-TS and VOB the read pass named no byte inside
 zero run. So in those containers every run counts, whatever the audio.
 
 A healthy file prints nothing in the read pass, except at zero padding (below). Every line counts, except the lines the
-windows skip too: ffmpeg's repeat counter and the null muxer's complaint of a repeated timestamp. That complaint names
+windows skip too: ffmpeg's repeat counter, the line for an inverted chapter and the null muxer's complaint of a repeated timestamp. That complaint names
 no byte of the file, and a healthy episode printed it. A remux printed it once a packet, so the stderr goes through a pipe and only the other lines stay.
 A line that names a byte within 1 percent of the file of a run that counts belongs to that run, so it adds no doubt.
 `-ignore_unknown` leaves out a stream of a type ffmpeg does not know, as in some MPEG-TS files. `-map -0:N` leaves
@@ -1806,40 +1814,52 @@ frame at 24,000 bytes a second, ffmpeg puts the first whole frame at 32 ms and m
 in such an AVI the second packet may also start at the time of its bytes, the fragment's time plus its
 size over the bytes a second, within 2 ms. The entry names that time, ffmpeg's time and the bytes a
 second in `byte_time`. A header with no sample size, as for VBR MP3, counts frames and keeps ffmpeg's
-time. mkvmerge may also keep only the tail of a cut first MP3 or MP2 frame. That passes when every
-other packet matches and the second packet keeps its time, within 0.05 seconds (`SYNC`) for an AVI. Junk that
-moved the stream would move the second packet with every later one, so that check catches it.
-The first MP3 or MP2 packet can also hold junk before a whole frame, and the stream can end on a cut
-frame that mkvmerge drops. Junk is zeros, a RIFF header of at most 128 bytes, or the tail of a cut frame. Such a tail
-holds fewer bytes than the whole frame after it and starts with no frame sync. The rule runs in any
-container, and the measured files are AVIs. It passes when one read of packet 0 of each file shows
-the new packet 0 is the tail of the old one after the junk. The entry names the junk in
-`trimmed_first.junk` and the cut frame in `dropped`. The junk can hold 4 bytes that read as a frame
-header. ffmpeg then ends a packet where that false frame ends, so the first 2 packets of the original
-split the junk and the first frames at other places. The rule then joins the first 2 packets of the
-original and the first 1 or 2 packets of the new file, and every later packet must match in order. Each packet of
-the new head must start with a frame sync, because mkvmerge writes whole frames. A new head of 2 packets that split
-the first 2 frames 3 bytes off passed the join, and a decoder would lose both frames. The
-entry names both counts in `trimmed_first.packets` and both joined sizes in `trimmed_first.size`.
+time. mkvmerge may also keep only the tail of a cut first MP3 or MP2 frame. That passes when every other
+packet matches and the second packet keeps its time, within 0.05 seconds (`SYNC`) for an AVI. A new file that
+moves the whole stream moves the second packet too, so that check catches it. A head of zeros or a RIFF header
+takes the junk rule below. That rule also checks the first packet that ffmpeg times by its bytes, because junk
+can move the frames from that packet on and leave the second packet in place. The first MP3 or MP2 packet can
+also hold junk before a whole frame, and the stream can end on a cut frame that mkvmerge drops. Junk is zeros,
+a RIFF header of at most 128 bytes, or the tail of a cut frame. Such a tail holds fewer bytes than the whole
+frame after it and starts with no frame sync. The rule runs in any container, and the measured files are AVIs.
+It passes when one read of packet 0 of each file shows the new packet 0 is the tail of the old one after the
+junk. The entry names the junk in `trimmed_first.junk` and the cut frame in `dropped`. Zeros and a RIFF header
+are junk also when the stream ends on a whole frame and keeps its packet count. A head of other bytes then
+keeps the rule of a trimmed frame above. The junk can hold 4 bytes that read as a frame header. ffmpeg then
+ends a packet where that false frame ends, so the first 2 packets of the original split the junk and the first
+frames at other places. The rule then joins the first 2 packets of the original and the first 1 or 2 packets
+of the new file, and every later packet must match in order. Each packet of the new head must start with a
+frame sync, because mkvmerge writes whole frames. A new head of 2 packets that split the first 2 frames 3
+bytes off passed the join, and a decoder would lose both frames. The entry names both counts in
+`trimmed_first.packets` and both joined sizes in `trimmed_first.size`.
 
-mkvmerge 102 plays the junk as a delay of its bytes. In an AVI whose header has a sample size, the
-stream may then start at the junk's size over the bytes a second, within 2 ms, when the junk lasts
-0.2 seconds at most at that rate (`JUNK_TIME_MAX`). Every measured file has 0.1 seconds or less. ffmpeg times packet 0
-and the rest of its chunk a frame apart, so their times leave the junk out. It times the first packet
-of the next chunk by its bytes. That packet must come within 0.6 seconds of the start (`CHUNK_MAX`),
-and the new file must hold it at the same time within 2 ms. The dropped last frame must then hold
-fewer bytes than the new packet 0, a whole frame. Only the frames of the first chunk move against
-ffmpeg's read. With
-1,599 zero bytes at 16,000 bytes a second, mkvmerge starts the stream at 100 ms. In ffmpeg's read,
-packets 1 to 15 come 100 ms before the time of their bytes. Packet 16 comes at 0.518 seconds, the
-time of its bytes and its time in the new file. A first chunk that holds the whole stream gives no such packet, and neither does
-one with 2 seconds of zeros and 1 second of frames. The entry names the start, ffmpeg's start, the
-bytes a second and that packet in `byte_time`. The tail of a cut frame passes only so. A container or
-a header with no time of the bytes refuses it. Zeros and a header that fail it keep the check of the
-first packet after the head against ffmpeg's time. The refusal names that packet of the original, the second after a
-head of one packet and the third after a head of 2. Junk of more than 0.2 seconds at the header's rate refuses first. The
-refusal and the alert name its time and the cap, as "the audio starts with 0.31 s of unreadable data, more
-than the 0.2 s AMG converts". The entry holds the time in `trimmed_first.junk_time`. The proof also allows a last sample that an MP4 edit list hides.
+mkvmerge 102 plays the junk as a delay of its bytes. In an AVI whose header has a sample size, the stream may
+then start at the junk's size over the bytes a second, within 2 ms, when the junk lasts 0.2 seconds at most at
+that rate (`JUNK_TIME_MAX`). Every measured file has 0.1 seconds or less. ffmpeg times packet 0 and the rest
+of its chunk a frame apart, so their times leave the junk out. It times the first packet of the next chunk by
+its bytes. A header can count blocks of one frame each, as 384 bytes for MP3 at 128 kbit/s and 48 kHz. ffmpeg
+then reads the chunk in such blocks and times each block by its bytes. A packet that starts a block keeps the
+time of its bytes. A packet that starts inside a block takes the time of the block's start. So the first
+packet that starts a block is that packet. After zeros that fill whole blocks, it is the first packet after
+the zeros. That packet must come within 0.6 seconds of the start (`CHUNK_MAX`), and the new file must hold it
+at the same time within 2 ms. A dropped last frame must then hold fewer bytes than the new packet 0, a whole
+frame. Only the frames before that packet move against ffmpeg's read. With 1,599 zero bytes at 16,000 bytes a
+second, mkvmerge starts the stream at 100 ms. In ffmpeg's read, packets 1 to 15 come 100 ms before the time of
+their bytes. Packet 16 comes at 0.518 seconds, the time of its bytes and its time in the new file. With 1,152
+zero bytes in a header of 384-byte blocks, at 16,000 bytes a second, mkvmerge starts the stream at 72 ms, and
+packet 1 comes at 96 ms in both files. A first chunk that holds the whole stream gives no such packet, and
+neither does one with 2 seconds of zeros and 1 second of frames. The entry names the start, ffmpeg's start,
+the bytes a second and that packet in `byte_time`. The tail of a cut frame passes only so. A container or a
+header with no time of the bytes refuses it. Zeros and a header that fail it keep the check of the first
+packet after the head against ffmpeg's time. The new file must then still hold the first packet that ffmpeg
+times by its bytes at its time, within 2 ms, when there is one. A new file can start the stream at ffmpeg's
+start and play the frames from that packet on early by the time of the junk. That check refuses it. The
+refusal names the junk and the packet that moved, as "stream audio 1 (mp3) lost 1728 zero bytes before its
+first frame, and its packet at 0.120 s moved -72 ms". A refusal of the first packet after the head names that
+packet of the original, the second after a head of one packet and the third after a head of 2. Junk of more
+than 0.2 seconds at the header's rate refuses first. The refusal and the alert name its time and the cap, as
+"the audio starts with 0.31 s of unreadable data, more than the 0.2 s AMG converts". The entry holds the time
+in `trimmed_first.junk_time`. The proof also allows a last sample that an MP4 edit list hides.
 
 A few packets more may go at the ends when every other packet matches in order. The video may lose
 up to 3 packets at its end (`END_LOSS`), a loss of up to 3 frames that is accepted. The audio may lose
@@ -3847,8 +3867,21 @@ that hearing of a library would take weeks.
      second at most, so an outlier costs no more than a second. A change of segment costs 5 seconds, and a ratio other
      than 1 costs 2 more to enter. So only a real jump or drift starts a segment. A segment's level is the median of its
      anchors off its ratio. The first pass fits the file's offset, drift and jumps. A second pass fits ratio 1, at a
-     change cost of 1 second, to the starts the first pass gives. It finds local blocks against them. The moves of the
-     two passes add up.
+     change cost of 1 second, to the starts the first pass gives. It finds local blocks against them. A third pass
+     fits ratio 1 at the judge's change cost of 3.75 seconds, see "Timing outcome". It fits the starts the
+     first two passes give after each line stops at its own speech (`align.short_of_speech()`). The judge reads the
+     lines at those starts too, once the order step below has run. The moves of the three passes add up.
+
+     The third pass makes the plan and the judge read the same anchors one way. The fine pass can cut a stretch into
+     pieces that each fail the gate, while the judge fits the same anchors as one segment that passes it. The plan
+     then left the stretch where it was, and the judge posted it as still off. Four tester files of two shows held
+     such stretches, 0.75 to 1.2 seconds early by the truth. The fine pass cut each into pieces of 2 to 14 anchors.
+     The third pass offers the joined segment to the gate, and the gate stays as it is. On their 8 tracks, it moved
+     9 segments of 16 to 113 anchors, 0.55 to 1.0 seconds off. Against Whisper medium truth, 179 more lines start
+     within 0.5 seconds of their speech, and 7 more are put wrong. Five of the 7 are anchored lines whose heard speech
+     sits 0.5 seconds or more after the truth. Two have no anchor and moved with their segment. A segment under
+     "alert" that the judge never posts moves only when the gate passes it. 30 anchors 0.53 seconds off move as
+     "whole", and 30 anchors 0.49 seconds off stay.
 
      A subtitle timed for a video of another speed drifts at a ratio that no entry of `subsync.RATES` names. So the
      first pass also tries the ratio the anchors draw themselves (`align.free_rate()`), when they draw one through the
@@ -3911,10 +3944,27 @@ that hearing of a library would take weeks.
      them, and the order step sent the 10 lines of the block back.
      No line crosses another. Two line starts stay 0.5 seconds apart after the moves, or
      as far apart as they were. The line that moved toward the other yields, and never past its old start. A line cut
-     more than 1 second short of its move stays, so later lines never pile up behind it. A move that would start a
-     line before the file's start drops. A moved line keeps its length. It stops two frames, 0.083 seconds, before the
-     next new start, and shows 0.5 seconds at least, unless the next line starts sooner. The next line is the first
-     later line it did not show over (`align.after()`), so lines shown inside a long line do not count. A line that ended under 0.1
+     more than 1 second short of its move, and more than half of it, goes back to its old start. Each line behind a
+     line that goes back sits a whole move from its target, so it goes back in turn. On a whole-track shift of 29.6
+     seconds, a sound tag with no anchor took the smaller move of the line after it. It landed before the target of
+     the line before it, which the order step cut 1.23 seconds short. That line went back, and the 317 lines before it
+     went back after it. On a track 28 seconds late, the moves of a recap at the file's start fell before 0:00 and
+     dropped. The first line of the cold open after it went back the same way, and the whole cold open with it. So a
+     line that loses half its move or less keeps the rest, and under this half rule both shifts hold. Such a line
+     starts 0.5 seconds after the line before it, or as far as they were when that is less. So lines pile up behind
+     the line that held them, each half its move short of its target at most. A move of 2 seconds or less keeps the 1
+     second rule alone.
+
+     A pile that grows more than 0.22 seconds a line posts no alert. Each line of a pile sits farther off than the line
+     before it, by its old gap less 0.5 seconds. The judge fits levels, and an anchor costs 1 second at most there. A
+     stretch needs 10 anchors within that cost of their median, which a pile allows only up to 2 seconds over 9 steps.
+     A pile that grows 0.2 seconds a line can still post: 4 of 24 probe piles did. In a probe, 29 piled lines 1 second apart sat 0.5 to 14.5 seconds late
+     and posted nothing. A pile of 29 lines that grew 0.05 to 0.15 seconds a line posted one or two stretches of 11 to
+     20 lines. The planted and shifted corpora hold piles of 3 lines at most.
+
+     A move that would start a line before the file's start drops. A moved line keeps its length.
+     It stops two frames, 0.083 seconds, before the next new start, and shows 0.5 seconds at least, unless the next
+     line starts sooner. The next line is the first later line it did not show over (`align.after()`), so lines shown inside a long line do not count. A line that ended under 0.1
      seconds before the next one, or ran 0.02 seconds into it, keeps that small gap. It runs up to the next new start
      less the gap, for 7 seconds at most, or for its old length when that is longer. Only a line with no line shown
      inside it grows that way. A long line with lines inside it stops two frames before its next line. So a move opens
@@ -4009,7 +4059,9 @@ evidence give the stretches still off.
   second off or farther, a segment splits off from 4 anchors at a file end and from 8 in the middle. Up to 2.24.0 the
   judge priced a change point as the first pass does, at 5 seconds. Two change points then cost as much as 10 anchors
   1 second off or farther, and no stretch of 10 anchors split off in the middle of a file, at any offset. On captions
-  1.5 to 3.8 seconds early, 10 anchored lines in the middle of the file posted nothing. A stretch runs
+  1.5 to 3.8 seconds early, 10 anchored lines in the middle of the file posted nothing. The third pass of the
+  whole-file timing fits the curve at the same cost, so the gate sees each segment the judge would post, see "The
+  curve" under "Whole-file timing". A stretch runs
   from its earliest line to its latest, and sits off by its segment's level. It counts every line between its first
   and last anchored line. A stretch that starts at the first anchored line starts at the subtitle's first line, because no
   line before it was heard in time. One that ends at the last anchored line runs to the subtitle's last line the same
@@ -4021,8 +4073,17 @@ Live captions keep the stretches of the whole-file timing, and their alert says 
 stay off (`judge.live_facts()`). A subtitle timed by a reference or by the speech layout keeps the rules of its fit.
 Slices that no ratio explains post when they sit 1 second or more apart, or when `subsync.stepped()` shows a jump. The
 speech layout drops the mark of such slices whenever `subsync.stepped()` shows no jump, as when one slice alone sits
-off at an end song. That subtitle then posts nothing. An offset no fix lined up posts. The thresholds sit in one table,
-`subsync.TIMING`.
+off at an end song. That subtitle then posts nothing. An offset no fix lined up posts. So only a reference fit keeps
+slices with no step. A reference is in audio time, so such slices that all sit 0.75 seconds or more off on one side
+(`subsync.MIN_SHIFT`) put the whole subtitle off. Its outcome is off, with their median as the offset no fix lined
+up. A Persian track 4.6 to 5.1 seconds late against the speech read in time up to 2.26.1, because its ten slices
+spread 0.52 seconds and showed no step. Slices that cross zero, or that sit under 0.75 seconds off, stay in time.
+The thresholds sit in one table, `subsync.TIMING`.
+
+The alert names the reference a subtitle was timed against, as "compared with the English subtitles (track 1)". When
+the plan of that reference failed, or `SUBTITLES=check` left it out, the reference is still off in the file. Its
+slices are in audio time all the same, so the sentence says "compared with the speech" (`judge.off_facts()`,
+"ref_off"). The reason of the alert still names the reference, see "Alerts".
 
 An outcome is one of five states. In time: nothing moved, and nothing sits off. Fixed: lines moved, and nothing sits
 off after the moves. Partly fixed: lines moved, and stretches still sit off. Off: nothing moved, and stretches sit off.

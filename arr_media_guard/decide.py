@@ -1220,17 +1220,17 @@ def channels(layout):
 def parse_sample(stderr, rc=0):
     """One ffmpeg volumedetect run with -loglevel level+info -> a dict.
 
-    n: decoded samples, all channels. max: peak dB or None. errors: error lines that matter. ran: ffmpeg exited 0 with
-    no fatal line, so the sample means something. cut: the file ended early. rate and ch: from ffmpeg's own output
-    stream line, never from the container's declared values. ffmpeg may print a first volumedetect block for a probe
-    graph, so the last value of each field counts.
+    n: decoded samples, all channels. max: peak dB or None. errors: error lines that matter, which leaves out HARMLESS
+    lines and the CHAPTER line. ran: ffmpeg exited 0 with no fatal line, so the sample means something. cut: the file
+    ended early. rate and ch: from ffmpeg's own output stream line, never from the container's declared values. ffmpeg
+    may print a first volumedetect block for a probe graph, so the last value of each field counts.
     """
     last = lambda k: (re.findall(rf"{k}: (-?[0-9.]+|-?inf)", stderr) or [None])[-1]
     mx = last("max_volume")
     out = stderr.split("Output #0", 1)[1] if "Output #0" in stderr else ""
     m = re.search(r"Audio: [^,]+, (\d+) Hz, ([^,]+),", out)
     return {"n": int(last("n_samples") or 0), "max": float(mx) if mx not in (None, "-inf", "inf") else (-91.0 if mx else None),
-            "errors": sum("[error]" in line and not any(h in line for h in HARMLESS) for line in stderr.splitlines()),
+            "errors": sum("[error]" in line and not any(h in line for h in HARMLESS) and not CHAPTER.fullmatch(line) for line in stderr.splitlines()),
             "ran": rc == 0 and "[fatal]" not in stderr, "cut": any(c in stderr for c in CUT),
             "rate": int(m.group(1)) if m else None, "ch": channels(m.group(2).strip()) if m else None}
 
@@ -1451,6 +1451,10 @@ GAP = 1.0                        # seconds between two output frames that mean l
 # The mpeg4 decoder logs the low_delay line once after a seek into packed B-frames. Clean avi files log it in a window,
 # and never in a full decode.
 NOISE = ("[null @", "Last message repeated", "SEI type", "low_delay flag set incorrectly")
+# libavformat's line for a chapter whose end lies before its start, which RFC 9559 5.1.7.1.4.4 forbids. Every demuxer
+# logs it as it opens such a file, and ffmpeg drops the chapter. A chapter's times hold no frame, so the line is noise.
+# proof.bad_lines() keeps it, so a remux of such a file still fails its read.
+CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Chapter end time -?\d+ before start -?\d+")
 NO_DECODER = "no decoder found"   # ffmpeg has no decoder for the video track, such as encrypted video (encv)
 # ffmpeg's evidence of an encrypted track: the CENC FourCC of a sample entry, and the key id of a Matroska ContentEncryption
 ENCRYPTED = re.compile(r"\bencv\b|\benc_key_id\b")
@@ -1483,13 +1487,19 @@ def cover(s, streams):
     return still(s) and s is not main_video(streams)
 
 
+def noise(line):
+    """Whether one stderr line of ffmpeg is noise: it holds a text of NOISE, or it is the CHAPTER line, with or without
+    its level tag. Only the whole line matches CHAPTER, so another line of the demuxer still counts."""
+    return any(n in line for n in NOISE) or bool(CHAPTER.fullmatch(line.strip()))
+
+
 def parse_window(stderr, rc=0):
     """One window's ffmpeg stderr (-loglevel level+info, showinfo filter) -> a dict.
 
     errors: container error lines anywhere, and decoder error lines and corrupt-frame warnings after the first output
-    frame. A decoder error before the first frame belongs to the seek. Clean windows log such lines, and a UHD remux
-    seek logs "PPS changed between slices". A container error there counts, because a seek with no
-    index reads through the damage on its way. gap: the longest step between output frames. steps: the steps between
+    frame. A noise() line is no error. A decoder error before the first frame belongs to the seek. Clean windows log
+    such lines, and a UHD remux seek logs "PPS changed between slices". A container error there counts, because a seek
+    with no index reads through the damage on its way. gap: the longest step between output frames. steps: the steps between
     output frames, see frame_steps(), which tell a variable frame rate, see off_rate(). late: the first
     frame came over LATE seconds after the window start, so the seek found no video there. empty: no frame at all.
     noisy: an empty window logged errors. cut: the file ended early. ran: ffmpeg exited 0, or the file was cut.
@@ -1501,7 +1511,7 @@ def parse_window(stderr, rc=0):
         m = FRAME.search(line)
         if m:
             pts.append(float(m.group(1)))
-        elif any(k in line for k in ("[error]", "[fatal]", "corrupt decoded frame")) and not any(n in line for n in NOISE + CUT):
+        elif any(k in line for k in ("[error]", "[fatal]", "corrupt decoded frame")) and not noise(line) and not any(c in line for c in CUT):
             errors += bool(pts) or (line.startswith(DEMUX) and "[error]" in line)
             noisy = noisy or "[error]" in line
     cut = any(c in stderr for c in CUT)
@@ -1648,18 +1658,18 @@ def copy_kind(line):
 
 
 def parse_copy(stderr, rc, size):
-    """The read pass's stderr and exit code -> a dict. lines: every line except NOISE, as the windows read it. A
+    """The read pass's stderr and exit code -> a dict. lines: every line except noise(), as the windows read it. A
     healthy file prints none. The null muxer's complaint of a repeated timestamp names no byte of the file, and
     healthy files print it. ran is False when ffmpeg could not open the file, which is no doubt. pos: the bytes the
     lines name, and at: those as shares of size. loose: the lines that name no place. truncated: the loose lines that
-    start with TAIL_LINE. noise: the NOISE lines. first: the first lines, for the log. kinds: the count of lines of
+    start with TAIL_LINE. noise: the noise() lines. first: the first lines, for the log. kinds: the count of lines of
     each kind of copy_kind(), "other" for None. audio: [decoder name, its lines] for each audio decoder that printed
     one, where a REPEAT line after one of its lines adds its count."""
     lines, audio, last = [], {}, None   # audio: {logger instance: [name, lines]}, last: the instance of the line before
     for x in stderr.splitlines():
         if (r := REPEAT.match(x)) and last:
             audio[last][1] += int(r.group(1))
-        if not x.strip() or any(n in x for n in NOISE):
+        if not x.strip() or noise(x):
             last = last if r else None   # the repeats of a NOISE line are no audio errors
             continue
         lines.append(x.strip())
@@ -1672,7 +1682,7 @@ def parse_copy(stderr, rc, size):
     return {"ran": not (rc and any(u in x for x in lines for u in UNREADABLE)), "lines": len(lines), "pos": pos,
             "at": [round(b / size, 4) for b in pos] if size else [], "loose": sum(not POS.search(x) for x in lines),
             "truncated": sum(x.startswith(TAIL_LINE) for x in lines if not POS.search(x)),
-            "noise": sum(any(n in x for n in NOISE) for x in stderr.splitlines()), "first": lines[:3],
+            "noise": sum(map(noise, stderr.splitlines())), "first": lines[:3],
             **({"kinds": dict(kinds), "audio": list(audio.values())} if lines else {})}
 
 

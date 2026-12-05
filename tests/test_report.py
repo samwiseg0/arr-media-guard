@@ -627,6 +627,13 @@ SUB_LINES = [
     ({"code": "unforced", "name": "F.en.forced.srt", "renamed": False, "to": "F.en.forced.srt.txt", "taken": "F.en.srt"},
      "The subtitles in F.en.forced.srt hold the whole dialogue under a forced name, so players show them by themselves. --apply would rename "
      "the file to F.en.forced.srt.txt, because F.en.srt is taken.", None),
+    # The plan of the reference did not take effect, so the reference is still off and the slices compare with the speech
+    ({"code": "off", "track": "s2", "ref": "s1", "ref_off": True, "why": "the cues are off", "offsets": None, "unfixed": 4.9},
+     "The Spanish subtitles (track 2) seem about 4.9 s late compared with the speech, but no fix lined them up well enough, so they were "
+     "left as they are.", None),
+    ({"code": "off", "track": "s2", "ref": "s1", "ref_off": True, "why": "the cues are off", "offsets": [-0.2, -0.3, -0.2, -0.2, -0.3, -0.2, -1.1,
+      -1.0, -1.1, -1.1], "unfixed": None}, "The Spanish subtitles (track 2) are out of sync compared with the speech by different amounts in "
+     "different parts of the file, between 0.2 s and 1.1 s early. One shift can't fix that, so they were left as they are.", None),
 ]
 
 def test_every_template_has_a_golden():
@@ -1937,7 +1944,8 @@ STOPPED = {"findings": {14: "Converting to MKV", 15: "Replacing the file", 16: "
                          44: "Finding the shift", 45: "Finding the shift", 46: "Finding the shift", 47: "Finding the shift",
                          48: "Finding the shift", 49: "Finding the shift", 50: "Finding the shift", 51: "Finding the shift",
                          52: "Finding the shift", 53: "Finding the shift", 54: "Finding the shift", 56: "Writing the file", 57: "Writing the file",
-                         58: "Writing the file", 59: "Writing the file", 61: "Testing the fix", 64: "Writing the file"}}
+                         58: "Writing the file", 59: "Writing the file", 61: "Testing the fix", 64: "Writing the file", 71: "Testing the fix",
+                         72: "Finding the shift"}}
 
 
 def test_every_alert_code_has_its_step():

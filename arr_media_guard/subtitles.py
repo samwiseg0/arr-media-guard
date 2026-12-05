@@ -1261,9 +1261,11 @@ SUB_CHECKS = {
                                                        # version 3 adds no entry. Version 4 words each window's offset as
                                                        # late or early, and adds no entry. Version 5 checks a dense forced
                                                        # sidecar. It adds no entry, so no old file gets a recheck for it.
-    "reference_timing": {"version": 3, "fixes": {}},   # a subtitle timed against one whose words matched. Version 2 words
+    "reference_timing": {"version": 4, "fixes": {}},   # a subtitle timed against one whose words matched. Version 2 words
                                                        # each slice's offset as late or early, and adds no entry. Version 3
                                                        # takes a full forced sidecar as a reference, and adds no entry.
+                                                       # Version 4 calls off a fit whose slices all sit off on one side,
+                                                       # and words its alert anew. It moves no line, so it adds no entry.
     "foreign_timing": {"version": 1, "fixes": {}},     # Foreign subtitle timing and Incorrect subtitle identification. A
                                                        # version 2 that fixes the subtitles 1 left off adds 2: ["off"].
     "garbled_repair": {"version": 5, "fixes": {2: None}},   # Version 2 repairs only UTF-8 text, takes out a garbled ASS,
@@ -1285,15 +1287,20 @@ SUB_CHECKS = {
                                                        # entries, and ends a cue with no duration at the next block. Version 2
                                                        # made a plan of such a track that its remux could not write, and that
                                                        # result says fix too.
-    "block_timing": {"version": 5, "fixes": {3: ["fix"], 4: ["live", "off"], 5: None}},   # the timing of the lines of
-                                                       # --sub-time and the deep analysis. Version 3 writes the plan of a
-                                                       # HandBrake ASS track, as flash 2, so a result with fix gets a
-                                                       # recheck. Version 4 reads a straight drift as a drift, never as live
-                                                       # captions. Version 5 hears the whole file and times every line, see
-                                                       # sub_whole(). It can fix a file that any older version checked, so
-                                                       # each older result gets one recheck. A result does not say whether
-                                                       # its file has a text subtitle in the audio's language, so a file with
-                                                       # none gets its recheck too, and no whole-file hearing runs for it.
+    "block_timing": {"version": 6, "fixes": {3: ["fix"], 4: ["live", "off"], 5: None, 6: ["off"]}},   # the timing of
+                                                       # the lines of --sub-time and the deep analysis. Version 3 writes
+                                                       # the plan of a HandBrake ASS track, as flash 2, so a result with
+                                                       # fix gets a recheck. Version 4 reads a straight drift as a
+                                                       # drift, never as live captions. Version 5 hears the whole file
+                                                       # and times every line, see sub_whole(). It can fix a file that
+                                                       # any older version checked, so each older result gets one
+                                                       # recheck. A result does not say whether its file has a text
+                                                       # subtitle in the audio's language, so a file with none gets its
+                                                       # recheck too, and no whole-file hearing runs for it. Version 6
+                                                       # moves a stretch the timing judge fits as one segment that
+                                                       # passes the gate, and a line cut short keeps half its move. Both
+                                                       # fix lines that version 5 left off, so a result with off gets a
+                                                       # recheck.
 }
 SUB_FINDINGS = ("mismatch", "unknown", "fix", "off", "steps", "unfixable", "cut", "live", "unread")   # the words of sub_found()
 SUB_RUNS = {"import": ("subtitle_match", "reference_timing", "flash")}   # the checks each run of process() makes

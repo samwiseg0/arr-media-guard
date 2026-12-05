@@ -8,9 +8,9 @@ Whisper hears the whole file. run() then times every line of a subtitle against 
    file. A line anchors at the heard time of its first spoken word. There is no offset search, so any offset, drift
    or jump aligns.
 2. curve(): one offset curve over the anchors. Each segment has a frame-rate ratio and a level, and the curve may
-   change at any line. A change costs a fixed amount, so only real jumps start a segment. run() fits it twice: first
-   the file's offset, drift and jumps, then local blocks against that. The first fit also tries the ratio the anchors
-   draw through the whole file, see free_rate().
+   change at any line. A change costs a fixed amount, so only real jumps start a segment. run() fits it three times:
+   first the file's offset, drift and jumps, then local blocks against that, then at the change cost of judged(). The
+   first fit also tries the ratio the anchors draw through the whole file, see free_rate().
 3. plan(): one gate for every segment. The fewer anchors a segment has, the farther off it must sit to move on
    Whisper alone. The speech onsets can agree or disagree. A segment moves the lines it covers, see owners().
 4. The moves keep the screen sound. An anchored line moves toward its own speech and never past it. A line with no
@@ -37,6 +37,9 @@ LEAD = T["speech lead"]
 LYRICS = re.compile(r"[♪♫#¶]")   # a line of song lyrics, as subsync.MUSIC, with the pilcrow some live captions use
 EPS = 0.01   # seconds of rounding the safety rules allow. A shift keeps ms, and ASS keeps cs.
 DROP = 0.005  # seconds a move must exceed, else it drops
+# The change cost of judged(), in units of "fit cap". Two change points cost what "dense run" anchors cost that sit
+# "alert" off. The third pass of run() fits at the same cost, so gate() sees each stretch the judge would post.
+JUDGE_CHANGE = T["dense run"] * T["alert"] / (2 * T["fit cap"])
 
 
 def heard(windows):
@@ -332,8 +335,13 @@ def yielded(cues, at, mv):
 def apply_order(cues, news, pile=True):
     """{line index: new start} of news cut short where a line would cross another, or start under "shown" from it
     (or under the gap the two had). The line that moved toward the other yields, never past its old start. With pile,
-    a line cut more than "pile" short of its target stays where it was. Live captions move every line, so there a
-    line is cut short instead, as one line that stays would hold back every later line. Moves of DROP or less drop."""
+    a line cut more than "pile" short of its target, and more than "pile share" of its move, goes back to its old
+    start. Each line behind a line that goes back sits a whole move from its target, so it goes back in turn. On a
+    shift of 29.6 s, one cut of 1.2 s sent every line before it back that way. A line that loses "pile share" of its
+    move or less keeps the rest. It starts "shown" after the line before it, or the gap the two had when smaller. So
+    lines pile up behind the line that held them, each "pile share" of its move short of its target at most. Moves of
+    twice "pile" or less keep the "pile" rule alone. Live captions move every line, so there a line is cut short
+    instead, as one line that stays would hold back every later line. Moves of DROP or less drop."""
     s0 = [c[0] for c in cues]
     want = [news.get(i, x) for i, x in enumerate(s0)]
     s = list(want)
@@ -347,11 +355,11 @@ def apply_order(cues, news, pile=True):
             mi, mj = s[i] - s0[i], s[i - 1] - s0[i - 1]
             if mi < 0 and (mj <= 0 or -mi >= mj):
                 s[i] = min(s0[i], s[i - 1] + g)
-                if pile and abs(s[i] - want[i]) > T["pile"]:
+                if pile and abs(s[i] - want[i]) > max(T["pile"], T["pile share"] * abs(want[i] - s0[i])):
                     s[i] = want[i] = s0[i]
             else:
                 s[i - 1] = max(s0[i - 1], s[i] - g) if mj > 0 else s0[i - 1]
-                if pile and abs(s[i - 1] - want[i - 1]) > T["pile"]:
+                if pile and abs(s[i - 1] - want[i - 1]) > max(T["pile"], T["pile share"] * abs(want[i - 1] - s0[i - 1])):
                     s[i - 1] = want[i - 1] = s0[i - 1]
         if not bad:
             break
@@ -426,8 +434,7 @@ def judged(cues, at, news):
         return {"judged": False, "anchors": len(keys), "curve": [], "off": []}
     ys = [news.get(i, cues[i][0]) for i in keys]
     segs, off = [], []
-    change = T["dense run"] * T["alert"] / (2 * T["fit cap"])
-    for a, b, r, v in curve([at[i] for i in keys], ys, change, rates=(Fraction(1),)):
+    for a, b, r, v in curve([at[i] for i in keys], ys, JUDGE_CHANGE, rates=(Fraction(1),)):
         late, n = v - LEAD, b - a + 1
         segs.append({"first": keys[a], "last": keys[b], "anchors": n, "late": round(late, 2)})
         spread = statistics.median(abs(ys[k] - at[keys[k]] - v) for k in range(a, b + 1))
@@ -442,10 +449,10 @@ def run(cues, windows, onsets=(), lang="eng"):
     subtitles.onsets(), and lang the subtitle's 639-2 language, whose stopwords never align. Returns a dict:
 
     - "anchors": {line index: audio time of its first spoken word}, see anchors().
-    - "curve": a record per segment of each pass, see plan(): {"pass": "whole" or "fine", "first", "last": its first
-      and last anchored line, "anchors", "rate", "level": line start = rate * speech + level, "far": seconds its end
-      lines sit off their speech, "moves", "why": the rule that decided}. A segment that sits TIMING "move" or more
-      off also holds "lines", "spread" and "onsets": [verdict, lines timed where they sit, where it puts them].
+    - "curve": a record per segment of each pass, see plan(): {"pass": "whole", "fine" or "judge", "first", "last":
+      its first and last anchored line, "anchors", "rate", "level": line start = rate * speech + level, "far": seconds
+      its end lines sit off their speech, "moves", "why": the rule that decided}. A segment that sits TIMING "move" or
+      more off also holds "lines", "spread" and "onsets": [verdict, lines timed where they sit, where it puts them].
     - "scatter": the median seconds of the anchors from the first pass's curve, or None under "fit anchors".
     - "live": True when the scatter makes the track live captions, see per_line().
     - "moves": {line index: {"start", "end", "segs", "why"}} of each line whose times change. "segs" are the indices
@@ -457,8 +464,10 @@ def run(cues, windows, onsets=(), lang="eng"):
 
     The first pass fits the curve at every ratio of subsync.RATES, and at the ratio of free_rate() when the anchors
     draw one, and plans its moves. Over "live scatter" each line moves on its own instead. Else a second pass fits
-    ratio 1 with "fine change" at the starts the first pass gives, and plans local blocks of "block most" at most. The
-    two moves add up."""
+    ratio 1 with "fine change" at the starts the first pass gives, and plans local blocks of "block most" at most. A
+    third pass fits ratio 1 with JUDGE_CHANGE, the change cost of judged(), and plans the same way. It fits the starts
+    of the first two passes after short_of_speech(), which judged() sees. The fine pass can cut a stretch into pieces
+    that each fail gate(), where the judge fits one segment that passes it. The three moves add up."""
     stop = decide.STOPWORDS.get(lang, frozenset())
     at = anchors(cues, heard(windows), stop)
     keys = sorted(at)
@@ -475,14 +484,18 @@ def run(cues, windows, onsets=(), lang="eng"):
         why = {i: "live" if i in at else "between" for i in want}
         segs_of = {}
     else:
-        moved = [(c[0] + mv[i][0], c[1] + mv[i][0], c[2]) if i in mv else c for i, c in enumerate(cues)]
-        mv2, recs2 = plan(moved, at, curve(xs, [moved[i][0] for i in keys], T["fine change"], rates=(Fraction(1),)), keys,
-                          onsets, T["block most"], "fine")
-        segs_of = {i: [mv[i][1]] if i in mv else [] for i in set(mv) | set(mv2)}
-        for i, (m, g) in mv2.items():
-            segs_of[i].append(len(recs) + g)
-        recs += recs2
-        total = {i: mv.get(i, (0.0,))[0] + mv2.get(i, (0.0,))[0] for i in segs_of}
+        passes = [mv]   # {line index: (move, index in recs)} of each pass
+        for step, change in (("fine", T["fine change"]), ("judge", JUDGE_CHANGE)):
+            total = {i: sum(p[i][0] for p in passes if i in p) for i in set().union(*passes)}
+            if step == "judge":   # the starts that judged() sees
+                total = short_of_speech(cues, at, total)
+            s = [c[0] + total.get(i, 0.0) for i, c in enumerate(cues)]
+            got, more = plan([(x,) + c[1:] for x, c in zip(s, cues)], at, curve(xs, [s[i] for i in keys], change, rates=(Fraction(1),)),
+                             keys, onsets, T["block most"], step)
+            passes.append({i: (m, len(recs) + g) for i, (m, g) in got.items()})
+            recs += more
+        segs_of = {i: [p[i][1] for p in passes if i in p] for i in set().union(*passes)}
+        total = {i: sum(p[i][0] for p in passes if i in p) for i in segs_of}
         want = short_of_speech(cues, at, total)
         why = {i: "curve" if abs(m - total[i]) <= 1e-9 else "speech" if i in at else "between" for i, m in want.items()}
         pushed = yielded(cues, at, want)

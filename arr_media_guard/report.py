@@ -867,8 +867,9 @@ def off_line(x, t):
     are still off: the stretches that count their lines, from where to where, then the other places, a few named, more
     counted. With nothing moved it says where lines are off, and that they were left as they are. One stretch that
     holds every line reads as the whole subtitle off, never "in parts". A rest of the file no evidence judged says so.
-    An offset under subsync.IN_SYNC reads "in sync", so a span from one reads "up to" its other end."""
-    vs = f' compared with {sub_name(x["ref"], x["langs"])}' if x.get("ref") else ""
+    An offset under subsync.IN_SYNC reads "in sync", so a span from one reads "up to" its other end. A reference whose
+    own plan did not take effect ("ref_off") is still off in the file, so the sentence compares with the speech."""
+    vs = " compared with the speech" if x.get("ref_off") else f' compared with {sub_name(x["ref"], x["langs"])}' if x.get("ref") else ""
     name = cap(sub_name(x["track"], x["langs"]))
     lo, hi = sorted((min(x["offsets"]), max(x["offsets"])), key=abs) if x.get("offsets") else (None, None)
     span = bold(f"up to {late_by([hi])}" if abs(lo) < subsync.IN_SYNC else f"between {late_by([lo, hi])}") if x.get("offsets") else None

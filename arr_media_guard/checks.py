@@ -936,8 +936,8 @@ COPY_KEEP = 1000   # lines of the read pass kept for their places. A healthy rem
 
 def copy_lines(stream, got):
     """Read the read pass's stderr into got, line by line in a thread of its own, so a long stderr never blocks
-    ffmpeg and never fills a disk. got takes the count of NOISE lines, the count of the other lines, and the first
-    COPY_KEEP of those in "kept". A repeat count of a kept line stays in "kept" after it, so parse_copy() counts the
+    ffmpeg and never fills a disk. got takes the count of noise lines, see decide.noise(), the count of the other
+    lines, and the first COPY_KEEP of those in "kept". A repeat count of a kept line stays in "kept" after it, so parse_copy() counts the
     repeats of an audio decoder. got["audio_unkept"] counts the audio lines that "kept" has no room for, with their
     repeats, see decide.copy_kind(). got["loose_unkept"] counts the other lines that "kept" has no room for. No place
     they name is read, so decide.whole_verdict() counts them as lines that name no place. got["truncated_unkept"]
@@ -946,7 +946,7 @@ def copy_lines(stream, got):
     for line in stream:
         if not line.strip():
             continue
-        if any(n in line for n in decide.NOISE):
+        if decide.noise(line):
             got["noise"] += 1
             if kept and decide.REPEAT.match(line) and len(got["kept"]) < COPY_KEEP:
                 got["kept"].append(line.rstrip("\n"))

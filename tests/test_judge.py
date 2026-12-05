@@ -206,9 +206,44 @@ def test_a_reference_timing_keeps_its_own_rules(timing, state):
     assert o["state"] == state and (o.get("seen") or {}).get("ref") == ("s1" if state == "off" else None), o
 
 
+@pytest.mark.parametrize("offsets, seen", [
+    ([5.08, 5.08, 4.96, 4.87, 4.66, 4.56, 4.86, 5.08, 4.93, 4.7], {"unfixed": 4.9}),   # about 5 s late, spread 0.52 s
+    ([-0.8, -0.9, -1.1, -1.0, -0.8, -0.9, -1.2, -1.0, -0.9, -0.8], {"unfixed": -0.9}),   # every slice early
+    ([0.75] * 10, {"unfixed": 0.75}), ([-0.75] * 10, {"unfixed": -0.75}), ([1.001] * 10, {"unfixed": 1.0}),   # MIN_SHIFT on the dot, a round
+    ([0.3, 0.1, -0.2, 0.0, 0.2, -0.1, 0.4, 0.1, -0.3, 0.2], None),   # spread across zero
+    ([0.7] * 10, None), ([0.75] * 9 + [0.7], None), ([-0.75] * 9 + [-0.7], None),   # a slice under MIN_SHIFT
+    ([5.0] * 6 + [5.7] * 4, {"offsets": [5.0] * 6 + [5.7] * 4})])   # every slice off on one side, with a step
+def test_reference_slices_with_no_step_all_off_on_one_side_are_off(offsets, seen):
+    """A reference is in audio time, so slices that all sit subsync.MIN_SHIFT or more off on one side put the whole
+    subtitle off, though they show no step. "unfixed" is their median, and the alert names the track. Slices with a
+    step keep the step rule."""
+    r = {"verdict": "fit", "why": "x", "reference": "s1", "timing": {"fix": None, "piecewise": True, "offsets": offsets, "why": "x"}}
+    rec = {"file_duration": 2564.0, "subtime": {"s4": r}}
+    o = judge.outcomes(rec, {"s4": r}, {})["s4"]
+    late = (seen or {}).get("unfixed") or max(offsets, key=abs)
+    assert (o["state"], o.get("seen")) == (("off", dict(seen, ref="s1")) if seen else ("in time", None)), o
+    assert o["off"] == ([{"at": 0.0, "to": 2564.0, "lines": None, "late": late, "clock": "slices"}] if seen else []), o
+
+
+@pytest.mark.parametrize("ref, ref_off", [
+    (judge.outcome("off", moved=390, written="failed", off=[STRETCH]), True), (judge.outcome("off", fix=FIX, written="check", off=[STRETCH]), True),
+    (judge.outcome("fixed", fix=FIX, written="done"), False), (judge.outcome("fixed", fix=FIX, written="planned"), False),
+    (judge.outcome("in time"), False), (None, False)])
+def test_the_off_sentence_compares_with_the_speech_when_the_reference_is_still_off(ref, ref_off):
+    """A reference is in audio time, see subsync.reference(). When its own plan failed or SUBTITLES check left it out,
+    the reference is still off in the file, so the sentence of a subtitle timed by it says "compared with the speech".
+    "ref" stays, as the alert's reason names it."""
+    r = {"verdict": "fit", "why": "x", "reference": "s1", "timing": {"fix": None, "unfixed": 4.9, "why": "x"}}
+    rec = {"file_duration": 2564.0, "subtime": {"s4": r}}
+    rec["subjudge"] = judge.outcomes(rec, {"s4": r}, {}) | ({"s1": ref} if ref else {})
+    lines = [x for x in judge.alert_lines(rec, {"s4": r}, True, {}) if x.get("track") == "s4"]
+    assert [(x["ref"], x.get("ref_off", False)) for x in lines] == [("s1", ref_off)], lines
+
+
 @pytest.mark.parametrize("timing, state", [
     ({"fix": None, "offsets": [-0.15] * 9 + [-1.2], "why": "x"}, "in time"),   # one slice alone, an end song: no "piecewise"
-    ({"fix": None, "piecewise": True, "offsets": [-0.15] * 6 + [-1.2] * 4, "why": "x"}, "off")])
+    ({"fix": None, "piecewise": True, "offsets": [-0.15] * 6 + [-1.2] * 4, "why": "x"}, "off"),
+    ({"fix": None, "offsets": [1.0] * 10, "why": "x"}, "in time")])   # no step, so no "piecewise", and the rule of a reference never applies
 def test_the_speech_layout_posts_its_slices_only_when_they_show_a_step(timing, state):
     """subsync.layout_fix() keeps a subtitle's slices as "piecewise" only when two or more of them share another offset.
     One slice alone 1.2 s off, as an end song gives, posts nothing, as in 2.7.0."""

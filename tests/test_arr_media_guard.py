@@ -8749,6 +8749,57 @@ def test_a_clean_file_with_no_cues_still_repairs(damaged, tmp_path, monkeypatch,
     assert result == "header repaired" and info["frames"] == 1920 and info["warnings"] is None, (result, info)
 
 
+# Two chapters, the second ending 41 ms before it starts, which RFC 9559 5.1.7.1.4.4 forbids
+INVERTED = """<?xml version="1.0"?><Chapters><EditionEntry><EditionUID>4242</EditionUID>
+<ChapterAtom><ChapterUID>1</ChapterUID><ChapterTimeStart>00:00:00.000</ChapterTimeStart><ChapterTimeEnd>00:00:39.717</ChapterTimeEnd></ChapterAtom>
+<ChapterAtom><ChapterUID>2</ChapterUID><ChapterTimeStart>00:00:39.717</ChapterTimeStart><ChapterTimeEnd>00:00:39.676</ChapterTimeEnd></ChapterAtom>
+</EditionEntry></Chapters>"""
+CHAPTER_LINE = "Chapter end time 39676000000 before start 39717000000"   # ffmpeg's line for it
+
+
+@pytest.fixture(scope="module")
+def inverted(damaged, tmp_path_factory):
+    """The clean file of damaged with the INVERTED chapters and Cues, and a copy with no Cues and random bytes at 40
+    percent, as garbage.mkv of damaged."""
+    d = tmp_path_factory.mktemp("inverted")
+    (d / "ch.xml").write_text(INVERTED)
+    REAL_RUN(["mkvmerge", "-q", "-o", str(d / "clean.mkv"), "--chapters", str(d / "ch.xml"), str(damaged / "nocues.mkv")], check=True)
+    REAL_RUN(["mkvmerge", "-q", "-o", str(d / "garbage.mkv"), "--chapters", str(d / "ch.xml"), "--cues", "0:none", "--cues", "1:none",
+              str(damaged / "nocues.mkv")], check=True)
+    with open(d / "garbage.mkv", "r+b") as f:
+        f.seek(int(os.path.getsize(d / "garbage.mkv") * 0.4)); f.write(noise(2 << 20))
+    return d
+
+
+def test_an_inverted_chapter_is_no_playback_error(inverted, tmp_path, settings):
+    """ffmpeg logs one error line for a chapter that ends before it starts, each time it opens the file. The video
+    windows, the audio samples and the read pass leave that line out, so the clean file passes every check. Damage in
+    a file with the same chapter is still broken."""
+    settings(log=str(tmp_path / "log.jsonl"), state_dir=str(tmp_path))
+    path = str(inverted / "clean.mkv")
+    assert CHAPTER_LINE in REAL_RUN(["ffprobe", "-v", "error", path], capture_output=True, text=True).stderr   # the line comes
+    certain, doubts, fields = hook.video_check(path)
+    assert (certain, doubts) == (None, []) and [w["errors"] for w in fields["windows"]["list"]] == [0, 0, 0], (certain, doubts, fields)
+    certain, doubts, samples = hook.check_audio(path, REAL_MKVMERGE(path), [])
+    assert (certain, doubts, [s["errors"] for s in samples]) == (None, [], [0, 0, 0, 0]), samples   # three samples and the full decode
+    got, zeros, more, f = hook.whole_check(path)
+    assert (got, zeros, more, f["ffmpeg"]["lines"], f["ffmpeg"]["noise"]) == (None, [], [], 0, 1), f
+    certain, _, fields = hook.video_check(str(inverted / "garbage.mkv"))
+    assert certain and certain.startswith("the video is broken at 2 of 3 places checked"), (certain, fields)
+
+
+def test_a_subtitle_rewrite_of_a_file_with_an_inverted_chapter_still_fails(sync_mkv, tmp_path, settings):
+    """proof.bad_lines() keeps the chapter line that the checks leave out. So the read of the moved tracks fails, and
+    the original stays as it was."""
+    (tmp_path / "ch.xml").write_text(INVERTED)
+    path = str(tmp_path / "f.mkv")
+    REAL_RUN(["mkvmerge", "-q", "-o", path, "--chapters", str(tmp_path / "ch.xml"), str(sync_mkv / "f.mkv")], check=True)
+    settings(keep_days=0)
+    before = open(path, "rb").read()
+    _, result, _ = hook.resub(path, REAL_MKVMERGE(path), os.stat(path), True, {2: {"rate": "1/1", "offset": 1.0}})
+    assert result.startswith("subtitle remux failed: ") and CHAPTER_LINE in result and open(path, "rb").read() == before, result
+
+
 def test_a_read_cap_stop_with_no_error_is_no_sign_of_damage(mkvs, tmp_path, monkeypatch, settings):
     """Every window of a large file with no index may read over 512 MiB and stop. That window is exempt from the
     repair gate only when it logged no error on the way, and only in a file with no usable Cues."""
@@ -13536,11 +13587,11 @@ def test_a_cut_first_audio_frame_passes_and_is_logged(monkeypatch, tmp_path, cas
         assert proof[1].get("dropped") == ({"pts": 390.96, "size": 412} if case.startswith("both") else None)
 
 
-def avi_cut_audio(src, dst, cut, join, head=b"", tail=0):
+def avi_cut_audio(src, dst, cut, join, head=b"", tail=0, block=1):
     """A copy of the AVI src at dst whose first audio chunk loses its first cut bytes and takes the data of the join
-    audio chunks after it, as in an AVI cut out of a longer one, and whose audio header counts bytes, 24,000 a second.
-    head goes in front of the first audio chunk, and the last audio chunk loses its last tail bytes. movi and idx1 are
-    written again. ffmpeg's AVIs keep no other index."""
+    audio chunks after it, as in an AVI cut out of a longer one, and whose audio header counts bytes, 24,000 a second,
+    in blocks of block bytes. head goes in front of the first audio chunk, and the last audio chunk loses its last tail
+    bytes. movi and idx1 are written again. ffmpeg's AVIs keep no other index."""
     d = open(src, "rb").read()
     movi, idx = d.find(b"movi"), d.rfind(b"idx1")
     n = struct.unpack_from("<I", d, idx + 4)[0]
@@ -13560,9 +13611,9 @@ def avi_cut_audio(src, dst, cut, join, head=b"", tail=0):
     out = bytearray(d[:movi - 8] + b"LIST" + struct.pack("<I", len(body)) + body + b"idx1" + struct.pack("<I", len(index)) + index + d[idx + 8 + n:])
     struct.pack_into("<I", out, 4, len(out) - 8)
     strh = [m.start() for m in re.finditer(b"strh", out)][1] + 8
-    struct.pack_into("<II", out, strh + 20, 1, 24000)   # dwScale and dwRate
-    struct.pack_into("<I", out, strh + 44, 1)           # dwSampleSize
-    struct.pack_into("<IH", out, out.find(b"strf", strh) + 16, 24000, 1)   # nAvgBytesPerSec and nBlockAlign
+    struct.pack_into("<II", out, strh + 20, block, 24000)   # dwScale and dwRate
+    struct.pack_into("<I", out, strh + 44, block)           # dwSampleSize
+    struct.pack_into("<IH", out, out.find(b"strf", strh) + 16, 24000, block)   # nAvgBytesPerSec and nBlockAlign
     open(dst, "wb").write(out)
 
 
@@ -13614,7 +13665,7 @@ def test_only_avi_audio_that_counts_bytes_starts_at_the_time_of_its_bytes(monkey
 
 @pytest.mark.parametrize("junk, at, ms, fault", [
     ("cut", 0.015, -15, "stream audio 1 (mp3) lost 360 bytes of a cut frame before its first frame, and does not start at the time of those bytes"),
-    ("zero", 0.1, -40, "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +60 ms"),
+    ("zero", 0.1, -40, "stream audio 1 (mp3) lost 2400 zero bytes before its first frame, and its second packet moved +60 ms"),
 ])
 def test_mp3_junk_before_the_first_frame_of_an_avi_starts_at_the_time_of_its_bytes(tmp_path, settings, junk, at, ms, fault):
     """An AVI with MP3 at 192 kbit/s opens with junk and 2 whole frames in one chunk, and ends on a cut frame. Its
@@ -13660,12 +13711,13 @@ def test_mp3_zeros_that_move_the_whole_first_chunk_fail(tmp_path, settings, zero
                       str(full)], capture_output=True, text=True, check=True).stdout)   # one frame a chunk
     avi_cut_audio(full, path, 0, (frames or n - 1) - 1, bytes(zeros), 200)
     result, info = converted(path, tmp_path, settings)
-    want = "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +150 ms" if zeros < 4800 else \
+    want = "stream audio 1 (mp3) lost 3600 zero bytes before its first frame, and its second packet moved +150 ms" if zeros < 4800 else \
         f"the audio starts with {zeros / 24000:g} s of unreadable data, more than the 0.2 s AMG converts"
     assert result == f"repack failed: {want}", (result, info["proof"])
 
 
-CUT_UNTIMED ="stream audio 1 (mp3) lost 160 bytes of a cut frame before its first frame, and does not start at the time of those bytes"
+CUT_UNTIMED = "stream audio 1 (mp3) lost 160 bytes of a cut frame before its first frame, and does not start at the time of those bytes"
+ZEROS_1600 = "stream audio 1 (mp3) lost 1600 zero bytes before its first frame, and "
 
 
 @pytest.mark.parametrize("case, fault", [
@@ -13677,22 +13729,26 @@ CUT_UNTIMED ="stream audio 1 (mp3) lost 160 bytes of a cut frame before its firs
     ("cut, no chunk in 0.6 s", CUT_UNTIMED),
     ("cut of a whole frame", "stream audio 1 (mp3) holds 999 packets in the new file, 1000 in the original"),
     ("cut with a frame sync", "stream audio 1 (mp3) holds 999 packets in the new file, 1000 in the original"),
-    ("zeros, start at 60 ms", "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +60 ms"),   # ffmpeg's time as before
-    ("zeros, no chunk in 0.6 s", "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +100 ms"),
-    ("zeros, chunk moved", "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +100 ms"),
-    ("zeros, whole last frame", "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +100 ms"),   # no byte time, so the 2.21.6 check
+    ("zeros, start at 60 ms", ZEROS_1600 + "its second packet moved +60 ms"),   # ffmpeg's time as before
+    ("zeros, start at 0", ZEROS_1600 + "its packet at 0.517 s moved -100 ms"),   # the second packet keeps ffmpeg's time, and packet 16 moves
+    ("zeros, start at 0, packet 16 untimed", ZEROS_1600 + "its packet at 0.517 s has no time in the new file"),
+    ("zeros, packet 0 10 ms late", ZEROS_1600 + "its second packet moved +100 ms"),   # packet 16 keeps its time, and the start fails
+    ("zeros, no chunk in 0.6 s", ZEROS_1600 + "its second packet moved +100 ms"),
+    ("zeros, chunk moved", ZEROS_1600 + "its second packet moved +100 ms"),
+    ("zeros, whole last frame", ZEROS_1600 + "its second packet moved +100 ms"),   # no byte time, so the 2.21.6 check
 ])
 def test_mp3_junk_passes_only_at_the_time_of_its_bytes(monkeypatch, tmp_path, case, fault):
     """Junk before the first MP3 frame of an AVI whose header counts bytes: the stream may start at the time of the
     junk's bytes. ffmpeg times packets 1 to 15 a frame apart, and packet 16, the first of the next chunk, by its bytes.
     That packet must come within 0.6 s and keep its time in the new file. Zeros that fail that keep the check of
-    ffmpeg's time. The tail of a cut frame passes only at the time of its bytes, so a start at 0, a header that counts
-    frames, an MP4 and a next chunk past 0.6 s fail. A tail of a whole frame or more, or one that starts with a frame
-    sync, is no junk, and the last packet mkvmerge drops must be shorter than a whole frame."""
+    ffmpeg's time, and packet 16 must still keep its time. The tail of a cut frame passes only at the time of its
+    bytes, so a start at 0, a header that counts frames, an MP4 and a next chunk past 0.6 s fail. A tail of a whole
+    frame or more, or one that starts with a frame sync, is no junk, and the last packet mkvmerge drops must be shorter
+    than a whole frame."""
     head = {"zeros": bytes(1600), "cut of a whole frame": bytes(i % 200 + 1 for i in range(417)),
             "cut with a frame sync": b"\xff\xfb" + MP3_FRAME[50:208]}.get(case.partition(",")[0], MP3_FRAME[50:210])
     old0, rate, jump = head + MP3_FRAME, 16000, 40 if "no chunk" in case else 16
-    at = 0.0 if case == "cut, start at 0" else 0.06 if case.endswith("60 ms") else round(len(head) / rate, 3)
+    at = 0.0 if "start at 0" in case else 0.06 if case.endswith("60 ms") else round(len(head) / rate, 3)
     streams = [{"index": 0, "codec_type": "video", "codec_name": "mpeg4"}, {"index": 1, "codec_type": "audio", "codec_name": "mp3"}]
     monkeypatch.setattr(hook, "ff_streams", lambda p: ("mov,mp4,m4a,3gp,3g2,mj2" if case.endswith("MP4") and p.endswith(".avi") else
                                                        "avi" if p.endswith(".avi") else "matroska,webm", streams, 26.0))
@@ -13705,6 +13761,10 @@ def test_mp3_junk_passes_only_at_the_time_of_its_bytes(monkeypatch, tmp_path, ca
     shift = len(head) / rate - at   # how much earlier than its bytes the new file plays each packet
     new = {"count": 999, "empty": 0, "digest": "b", "but_first": "a-ends", "first": len(MP3_FRAME), "start": at, "end": 25.974, "sizes": [417] * 999,
            "times": [at] + [round(t - shift + (0.01 if case.endswith("chunk moved") and i == jump else 0), 3) for i, t in enumerate(by_bytes[1:999], 1)]}
+    if case.endswith("untimed"):
+        new["times"][jump] = None
+    if case.endswith("10 ms late"):
+        new["times"][0] = new["start"] = round(at + 0.01, 3)
     monkeypatch.setattr(hook, "packet_hashes", lambda path, maps, bsf, texts, folder, timeout, raw=False, opts=():
                         ({0: video, 1: old if path.endswith(".avi") else new}, {}))
     fake_places(monkeypatch)
@@ -13790,6 +13850,103 @@ def test_mp3_zeros_pass_at_the_time_of_their_bytes_up_to_0_2_s(tmp_path, setting
         assert audio["byte_time"]["chunk"] == {"packet": 2, "pts": [round(at + 0.048, 3)] * 2}, audio
 
 
+@pytest.mark.parametrize("block, ms, fault", [
+    (576, 0, None),   # a header of 576-byte blocks, one MP3 frame each: ffmpeg times packet 1 by its bytes
+    (1, 0, None),     # a header of bytes: ffmpeg times packet 2, the first of the next chunk, by its bytes
+    (576, 3, "stream audio 1 (mp3) lost 1728 zero bytes before its first frame, and its packet at 0.096 s moved +3 ms"),
+    (576, 40, "stream audio 1 (mp3) lost 1728 zero bytes before its first frame, and its packet at 0.096 s moved +40 ms"),
+    (1, -72, "stream audio 1 (mp3) lost 1728 zero bytes before its first frame, and its packet at 0.120 s moved -72 ms"),
+])
+def test_mp3_zeros_before_a_whole_last_frame_start_at_the_time_of_their_bytes(tmp_path, settings, block, ms, fault):
+    """An AVI with MP3 at 192 kbit/s opens with 1,728 zero bytes and 2 whole frames in one chunk, and ends on a whole
+    frame, so both files hold the same count of packets. Its header counts bytes, 24,000 a second, in blocks of 576
+    bytes or of one byte. mkvmerge drops the zeros and plays them as a delay of their bytes, 72 ms. ffmpeg joins them
+    to frame 0 at 0. The proof passes at the time of the zeros' bytes and names it in byte_time. A new file that plays
+    the stream 3 or 40 ms later than that fails. So does a new file that starts the stream at 0 and plays packet 2, the
+    first of the next chunk, 72 ms early."""
+    if not (shutil.which("ffmpeg") and shutil.which("mkvmerge")):
+        pytest.skip("needs ffmpeg and mkvmerge")
+    full, path, out = tmp_path / "full.avi", tmp_path / "Clip.avi", tmp_path / "late.mkv"
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24:duration=8", "-f", "lavfi", "-i",
+                "sine=duration=8:sample_rate=48000", "-c:v", "mpeg4", "-vtag", "DX50", "-c:a", "libmp3lame", "-b:a", "192k", str(full)], check=True)
+    avi_cut_audio(full, path, 0, 1, bytes(1728), 0, block)
+    if fault:
+        REAL_RUN(hook.convert_cmd(str(path), str(out), hook.mkvmerge(str(path)), [], sync=[{"track": 1, "ms": ms}])[5:], check=True)
+        assert proved(str(path), str(out), [], str(tmp_path))[0] == fault
+        return
+    result, info = converted(path, tmp_path, settings)
+    audio, chunk = info["proof"][1], {"packet": 1, "pts": [0.096, 0.096]} if block > 1 else {"packet": 2, "pts": [0.12, 0.12]}
+    assert result == "repacked" and audio["trimmed_first"] == {"pts": 0.0, "size": [2304, 576], "junk": "zero"}, (result, audio)
+    assert audio["byte_time"] == {"at": 0.072, "ffmpeg": 0.0, "rate": 24000.0, "chunk": chunk}, audio
+    assert audio["start"] == [0.072, 0.072] and "dropped" not in audio, audio
+
+
+def test_mp3_riff_header_in_blocks_of_a_frame_keeps_ffmpegs_time(tmp_path, settings):
+    """An AVI with MP3 at 192 kbit/s opens with a RIFF header of 70 bytes and 2 whole frames in one chunk, and ends on a
+    whole frame. Its header counts bytes, 24,000 a second, in blocks of 576 bytes, one frame each. ffmpeg times each
+    frame by the start of the block that holds it, 2.9 ms before its bytes, so no packet keeps the time of its bytes.
+    The proof keeps the check of ffmpeg's time, and the stream passes at the time of the header's bytes."""
+    if not (shutil.which("ffmpeg") and shutil.which("mkvmerge")):
+        pytest.skip("needs ffmpeg and mkvmerge")
+    full, path = tmp_path / "full.avi", tmp_path / "Clip.avi"
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24:duration=8", "-f", "lavfi", "-i",
+                "sine=duration=8:sample_rate=48000", "-c:v", "mpeg4", "-vtag", "DX50", "-c:a", "libmp3lame", "-b:a", "192k", str(full)], check=True)
+    avi_cut_audio(full, path, 0, 1, b"RIFF" + bytes(66), 0, 576)
+    result, info = converted(path, tmp_path, settings)
+    audio = info["proof"][1]
+    assert result == "repacked" and audio["trimmed_first"] == {"pts": 0.0, "size": [646, 576], "junk": "header"}, (result, audio)
+    assert audio["byte_time"] == {"at": 0.003, "ffmpeg": 0.0, "rate": 24000.0} and audio["start"] == [0.0, 0.003], audio
+
+
+@pytest.mark.parametrize("case, fault", [
+    ("zeros", None),   # 1,152 zero bytes at 16,000 bytes a second: the stream starts 72 ms later, and packet 1 keeps the time of its bytes
+    ("header", None),   # a RIFF header of 70 bytes
+    ("zeros, VBR header", None),   # no time of the bytes: packet 1 keeps ffmpeg's time
+    ("cut, start at 0", None),   # the tail of a cut frame keeps the rule of a trimmed frame, so ffmpeg's time passes as before
+    ("other", "stream audio 1 starts +0.072 s from the video in the new file, +0.000 s in the original"),   # 1,152 bytes of no junk, as before
+    ("zeros, 3 ms late", "stream audio 1 (mp3) lost 1152 zero bytes before its first frame, and its packet at 0.098 s moved +3 ms"),
+    ("zeros, 40 ms late", "stream audio 1 (mp3) lost 1152 zero bytes before its first frame, and its packet at 0.098 s moved +40 ms"),
+    ("zeros of 0.25 s", "the audio starts with 0.25 s of unreadable data, more than the 0.2 s AMG converts"),
+])
+def test_mp3_junk_before_a_whole_last_frame_is_zeros_or_a_header(monkeypatch, tmp_path, case, fault):
+    """An AVI MP3 stream whose packet 0 holds a head before a whole frame, and that ends on a whole frame, keeps its
+    packet count. A head of zeros or a RIFF header is junk then. The stream may start at the time of the junk's bytes
+    when packet 1, which ffmpeg times by its bytes, keeps its time. A start 3 or 40 ms later than that fails, and so do
+    zeros of more than 0.2 s. A header that counts frames has no time of the bytes, so packet 1 keeps ffmpeg's time.
+    The tail of a cut frame and other bytes keep the rule of a trimmed frame. The second packet and the start then keep
+    ffmpeg's time within 50 ms."""
+    kind, vbr, rate = case.partition(",")[0].partition(" ")[0], "VBR" in case, 16000
+    head = bytes(4000) if "0.25" in case else {"zeros": bytes(1152), "header": b"RIFF" + bytes(66), "cut": MP3_FRAME[50:210],
+                                                "other": bytes(i % 200 + 1 for i in range(1152))}[kind]
+    old0, sizes = head + MP3_FRAME, [len(head) + 417] + [417] * 999
+    by_bytes = [sum(sizes[:i]) / rate for i in range(1000)]   # the time of each packet's bytes
+    shift = 0.0 if vbr or kind == "cut" else len(head) / rate   # mkvmerge plays the head as a delay of its bytes
+    late = {"zeros, 3 ms late": 0.003, "zeros, 40 ms late": 0.04}.get(case, 0.0)
+    streams = [{"index": 0, "codec_type": "video", "codec_name": "mpeg4"}, {"index": 1, "codec_type": "audio", "codec_name": "mp3"}]
+    monkeypatch.setattr(hook, "ff_streams", lambda p: ("avi" if p.endswith(".avi") else "matroska,webm", streams, 26.1))
+    video = {"count": 650, "empty": 0, "digest": "v", "start": 0.0, "end": 26.0, "times": [i * 0.04 for i in range(650)]}
+    old = {"count": 1000, "empty": 0, "digest": "a", "but_first": "a-rest", "first": len(old0), "first_pts": 0.0, "last": 417, "last_pts": 26.04,
+           "start": 0.0, "end": 26.1, "sizes": sizes, "times": [i * 0.026 for i in range(1000)] if vbr else [0.0] + by_bytes[1:]}   # blocks by their bytes
+    new_t = [(i * 0.026 if vbr else shift + i * 417 / rate) + late for i in range(1000)]
+    new = {"count": 1000, "empty": 0, "digest": "b", "but_first": "a-rest", "first": 417, "start": new_t[0], "end": 26.1, "sizes": [417] * 1000,
+           "times": new_t}
+    monkeypatch.setattr(hook, "packet_hashes", lambda path, maps, bsf, texts, folder, timeout, raw=False, opts=():
+                        ({0: video, 1: old if path.endswith(".avi") else new}, {}))
+    fake_places(monkeypatch)
+    monkeypatch.setattr(hook, "packet_data", lambda path, index, bsf, n, timeout: old0 if path.endswith(".avi") else MP3_FRAME)
+    src, tmp = tmp_path / "Clip.avi", tmp_path / ".Clip.avi.repack-tmp"
+    src.write_bytes(avi_header((b"vids", 1, 25, 0, 0), (b"auds", *((1152, 48000, 0, 0) if vbr else (1, rate, 0, 1)))))
+    tmp.touch()
+    got, proof = proved(str(src), str(tmp), [], str(tmp_path))
+    assert got == fault, got
+    if not fault:
+        junk = {"zeros": "zero", "header": "header"}.get(kind)
+        assert proof[1]["trimmed_first"] == {"pts": 0.0, "size": [len(old0), 417], **({"junk": junk} if junk else {})} and proof[1]["match"], proof[1]
+        chunk = {"packet": 1, "pts": [round(by_bytes[1], 3)] * 2}
+        assert proof[1].get("byte_time") == ({"at": round(shift, 3), "ffmpeg": 0.0, "rate": 16000.0, "chunk": chunk} if junk and not vbr else None), proof[1]
+        assert proof[1]["start"] == [round(shift, 3)] * 2, proof[1]
+
+
 SPLIT_COUNT = "stream audio 1 (mp3) holds 400 packets in the new file, 401 in the original"
 
 
@@ -13798,8 +13955,8 @@ SPLIT_COUNT = "stream audio 1 (mp3) holds 400 packets in the new file, 401 in th
     ("2 and 1", None),   # 298 bytes of junk with a false Layer II header at byte 142, and a whole last frame
     ("2 and 2, packet 1 opens a chunk", None),   # ffmpeg times packet 1 by its bytes, and the search for the next chunk starts after the head
     ("2 and 1, RIFF, VBR header", None),   # no time of the bytes: the first packet after the head keeps ffmpeg's time within 50 ms
-    ("2 and 1, RIFF, VBR header, moved", "stream audio 1 (mp3) lost a trimmed first frame, and its third packet moved +60 ms"),   # packet 2 of the original
-    ("2 and 2, RIFF, VBR header, moved", "stream audio 1 (mp3) lost a trimmed first frame, and its third packet moved +60 ms"),
+    ("2 and 1, RIFF, VBR header, moved", "stream audio 1 (mp3) lost a header of 128 bytes before its first frame, and its third packet moved +60 ms"),   # packet 2 of the original
+    ("2 and 2, RIFF, VBR header, moved", "stream audio 1 (mp3) lost a header of 128 bytes before its first frame, and its third packet moved +60 ms"),
     ("2 and 2, start at 0", "stream audio 1 (mp3) lost 88 bytes of a cut frame before its first frame, and does not start at the time of those bytes"),
     ("2 and 1, start at 0", "stream audio 1 (mp3) lost 298 bytes of a cut frame before its first frame, and does not start at the time of those bytes"),
     ("2 and 1, whole last frame", "stream audio 1 (mp3) lost 298 bytes of a cut frame before its first frame, and does not start at the time of those bytes"),
@@ -13902,6 +14059,9 @@ def test_a_trimmed_first_audio_frame_passes_and_is_logged(monkeypatch, tmp_path,
     def hashes(path, maps, bsf, texts, folder, timeout, raw=False):
         return ({0: video, 1: audio} if path.endswith(".avi") else {0: new_v, 1: new_a}), {}
     monkeypatch.setattr(hook, "packet_hashes", hashes)
+    fragment = bytes(range(1, 241)) * 2   # a cut fragment with no frame sync, as packet 0 of the original
+    new_a["sizes"] = [new_a["first"]]
+    monkeypatch.setattr(hook, "packet_data", lambda path, index, bsf, n, timeout: fragment if path.endswith(".avi") else fragment[-new_a["first"]:])
     fake_places(monkeypatch)
     src, tmp = tmp_path / "Show.avi", tmp_path / ".Show.avi.repack-tmp"
     src.touch(); tmp.touch()
@@ -13953,7 +14113,7 @@ LOST_ONE = "stream audio 1 (mp3) holds 999 packets in the new file, 1000 in the 
     ("other head", LOST_ONE),
     ("short other head", LOST_ONE),   # 70 bytes of a frame, no RIFF header
     ("not the tail", LOST_ONE),
-    ("second packet moved", "stream audio 1 (mp3) lost a trimmed first frame, and its second packet moved +60 ms"),
+    ("second packet moved", "stream audio 1 (mp3) lost 626 zero bytes before its first frame, and its second packet moved +60 ms"),
 ])
 def test_a_trimmed_first_frame_may_come_with_a_cut_last_frame(monkeypatch, tmp_path, case, fault):
     """In an AVI, packet 0 of an MP3 stream can hold junk before a whole frame, and the last packet can be a cut frame.
@@ -24959,12 +25119,36 @@ def test_block_timing_5_rechecks_every_result_of_sub_time_and_the_deep_analysis_
     older version saved is stale, with or without a finding. A result block timing 5 saved is not. Subtitle match 3
     adds no entry, so a result of an import or of --sub-check stays unless subtitle match 2 named it."""
     at = lambda mode, v, **found: {**saved(mode, **found), "checks": {**saved(mode, **found)["checks"], "block_timing": {"version": v, "found": []}}}
-    assert hook.SUB_CHECKS["block_timing"]["version"] == 5 and hook.SUB_CHECKS["block_timing"]["fixes"][5] is None
+    assert hook.SUB_CHECKS["block_timing"]["fixes"][5] is None
     for mode in ("deep", "sub_time"):
         assert hook.sub_fixed(at(mode, 4)) == hook.sub_fixed(at(mode, 1)) == ["block_timing"] and hook.sub_fixed(at(mode, 5)) == []
     now = lambda mode, found: {**saved(mode, subtitle_match=found), "checks": {**saved(mode)["checks"], "subtitle_match": {"version": 2, "found": found}}}
     for mode in ("import", "sub_check"):
         assert hook.sub_fixed(saved(mode)) == hook.sub_fixed(now(mode, ["steps"])) == hook.sub_fixed(now(mode, ["off"])) == []
+
+
+def test_block_timing_6_rechecks_only_a_result_that_left_lines_off(env):
+    """Block timing 6 moves a stretch the timing judge fits as one segment that passes the gate, and a line cut short
+    keeps half its move. Both fix lines that version 5 left off. So only a result of version 5 whose timing alerted is
+    stale: not one with a fix, live captions or a clean check, and not one of version 6. Reference timing 4 only
+    alerts, so its results stay."""
+    assert hook.SUB_CHECKS["block_timing"]["version"] == 6 and hook.SUB_CHECKS["block_timing"]["fixes"][6] == ["off"]
+    assert hook.SUB_CHECKS["reference_timing"] == {"version": 4, "fixes": {}}
+
+    def at(mode, block, v=5, ref=()):
+        r = saved(mode, block_timing=block, reference_timing=list(ref))
+        for c in r["checks"]:
+            r["checks"][c]["version"] = hook.SUB_CHECKS[c]["version"]
+        r["checks"]["block_timing"]["version"], r["checks"]["reference_timing"]["version"] = v, 3
+        return r
+    results = {"off": at("deep", ["off"]), "fix off": at("sub_time", ["fix", "off"]), "fix": at("deep", ["fix"]), "live": at("sub_time", ["live"]),
+               "clean": at("deep", []), "v6 off": at("deep", ["off"], 6), "ref off": at("sub_time", [], ref=["off"])}
+    cache = os.path.join(hook.CFG.state_dir, "lid.sqlite")
+    for name, r in results.items():
+        path = os.path.join(os.path.dirname(env["path"]), f"{name}.mkv")
+        open(path, "wb").close()
+        hook.arr_lid.verdict_put(cache, path, r, False)
+    assert sorted(os.path.basename(p) for p in hook.sub_stale()["radarr"]) == ["fix off.mkv", "off.mkv"]
 
 
 def test_garbled_repair_2_rechecks_every_result_that_made_the_check_once():
@@ -28942,6 +29126,12 @@ def test_the_read_pass_reads_only_ffmpegs_error_lines():
     got = {"kept": [], "lines": 0, "noise": 0}   # a remux may log a NOISE line per packet before the one real error
     hook.copy_lines(io.StringIO(f"{dts}\n" * 20000 + f"\n{line}\n"), got)
     assert got == {"kept": [line], "lines": 1, "noise": 20000}
+    chap = "[matroska,webm @ 0x579c] Chapter end time 2553676000000 before start 2553717000000"   # an inverted chapter is noise, see decide.CHAPTER
+    assert D.parse_copy(f"{chap}\n{line}\n", 0, size) == {"ran": True, "lines": 1, "pos": [500], "at": [0.5], "loose": 0, "truncated": 0, "noise": 1,
+                                                       "first": [line], "kinds": {"container": 1}, "audio": []}
+    got = {"kept": [], "lines": 0, "noise": 0}
+    hook.copy_lines(io.StringIO(f"{chap}\n{chap} again\n"), got)
+    assert got == {"kept": [f"{chap} again"], "lines": 1, "noise": 1}, got
     opened = "[in#0 @ 0x5d41] Error opening input: Invalid data found when processing input\nError opening input file x.mkv.\n"
     output = "[out#0/null @ 0x60ce] Cannot map stream #0:2 - unsupported type.\nError opening output file -.\n"
     nested = "[matroska,webm @ 0x5c2] Element at 0x1f4 ending at 0xe6cb0ee exceeds containing master element ending at 0x266057"

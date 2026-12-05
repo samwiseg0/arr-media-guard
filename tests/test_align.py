@@ -473,11 +473,59 @@ def test_a_live_line_with_no_anchor_takes_the_smaller_move_around_it():
     assert 1 not in align.per_line(cues, {0: 8.0 - LEAD, 2: 15.0 - LEAD})   # the two move different ways
 
 
-@pytest.mark.parametrize("want, pile, got", [(9.6, True, {2: 10.5}), (9.4, True, {}), (9.4, False, {2: 10.5})])
-def test_a_line_cut_over_1_s_short_stays(want, pile, got):
-    """Line 2 moves from 20 s to want, and line 1 at 10 s stays. It stops 0.5 s after line 1, 0.9 or 1.1 s short."""
-    cues = [(0.0, 1.0, ""), (10.0, 11.0, ""), (20.0, 21.0, "")]
+@pytest.mark.parametrize("wall, want, pile, got", [
+    (18.5, 18.0, True, {2: 19.0}),      # a move of 2 s cut exactly 1 s short keeps the rest
+    (18.75, 18.0, True, {}),            # a move of 2 s cut 1.25 s short goes back, as half its move is 1 s
+    (18.75, 18.0, False, {2: 19.25}),   # live captions keep the cut line
+    (18.75, 18.25, True, {2: 19.25}),   # a move of 1.75 s cut exactly 1 s short keeps the rest, though that is over half
+    (19.0625, 18.5, True, {}),          # a move of 1.5 s cut 1.0625 s short goes back
+    (16.5, 14.0, True, {2: 17.0}),      # a move of 6 s cut exactly half, 3 s, short keeps the rest
+    (16.75, 14.0, True, {}),            # its target lies so far past line 1 that it loses over half its move
+    (10.0, 9.4, True, {2: 10.5}),       # a move of 10.6 s cut 1.1 s short keeps 9.5 s
+])
+def test_a_line_cut_over_1_s_and_over_half_its_move_short_goes_back(wall, want, pile, got):
+    """Line 2 moves from 20 s to want, and line 1 at wall stays. Line 2 stops 0.5 s after line 1. It goes back to 20 s
+    when that cuts it over 1 s and over half its move short."""
+    cues = [(0.0, 1.0, ""), (wall, wall + 1.0, ""), (20.0, 21.0, "")]
     assert align.apply_order(cues, {2: want}, pile) == got
+
+
+@pytest.mark.parametrize("wall, want, pile, got", [(1.5, 2.0, True, {0: 11.0}), (1.25, 2.0, True, {}), (1.25, 2.0, False, {0: 10.75}),
+                                                    (3.5, 6.0, True, {0: 13.0}), (3.25, 6.0, True, {}), (1.25, 1.75, True, {0: 10.75})])
+def test_a_line_cut_short_by_the_line_after_it_takes_the_same_rule(wall, want, pile, got):
+    """Line 0 moves from 10 s want seconds later, and line 1 at 10 s plus wall stays. Line 0 stops 0.5 s before line 1.
+    A move of 2 s or 1.75 s cut exactly 1 s short and a move of 6 s cut exactly 3 s short keep the rest. A cut of
+    1.25 s or 3.25 s sends line 0 back, unless the track is live captions."""
+    cues = [(10.0, 10.2, ""), (10.0 + wall, 10.2 + wall, ""), (30.0, 31.0, "")]
+    assert align.apply_order(cues, {0: 10.0 + want}, pile) == got
+
+
+@pytest.mark.parametrize("move", [1.8, 3.0])
+def test_a_line_that_stays_still_sends_a_dense_chain_back(move):
+    """Lines 0 to 9 start 1 s apart and move move seconds later. Line 10 stays at 10 s. Each line can then keep 0.5 s
+    of its move at most, which cuts it over 1 s and over half its move short. Line 9 goes back, and each line before
+    it goes back in turn."""
+    cues = [(float(i), i + 0.5, "") for i in range(11)]
+    assert align.apply_order(cues, {i: i + move for i in range(10)}) == {}
+
+
+def test_a_line_with_a_smaller_move_cuts_one_line_short_and_the_shift_holds():
+    """Lines start 3 s apart and move 29.5 s later. Line 38 has no anchor and takes a smaller move, 25.5 s, so it
+    lands 1 s before line 37's target. Line 37 stops 0.5 s before line 38, 1.5 s short of its move. That is under half
+    its move, so every line keeps its move. Without the share, line 37 went back, and every line before it in turn."""
+    cues = [(3.0 * i, 3.0 * i + 1.0, "") for i in range(40)]
+    news = {i: c[0] + 29.5 for i, c in enumerate(cues)}
+    news[38] = cues[38][0] + 25.5
+    assert align.apply_order(cues, news) == pytest.approx({**news, 37: news[38] - T["shown"]})
+
+
+def test_lines_held_at_the_file_start_cut_the_first_moved_lines_short():
+    """Lines 0 to 2 get no move, as their moves would start them before the file's start. Lines 3 to 30 start 2 s
+    apart from 30 s and move 28 s earlier. Lines 3 and 4 stop 0.5 s apart after line 2, 3 s and 1.5 s short. That is
+    under half their move, so lines 3 to 30 move. Without the share, line 3 went back, and every line after it."""
+    cues = [(0.5, 1.5, ""), (2.5, 3.5, ""), (4.5, 5.5, "")] + [(30.0 + 2 * i, 31.0 + 2 * i, "") for i in range(28)]
+    news = {i: cues[i][0] - 28.0 for i in range(3, 31)}
+    assert align.apply_order(cues, news) == pytest.approx({**news, 3: 5.0, 4: 5.5})
 
 
 @pytest.mark.parametrize("n, off", [(10, True), (9, False)])
@@ -518,6 +566,83 @@ def test_two_stretches_side_by_side_of_opposite_sign_keep_every_line():
     want = [[i for i, t in enumerate(speech) if lo <= t <= hi] for lo, hi in ((50, 72), (74, 96))]
     assert len(j["off"]) == 2 and all(x["first"] <= w[0] and w[-1] <= x["last"] and x["lines"] <= len(w) + 1 and x["late"] * d > 0
                                       for x, w, d in zip(j["off"], want, (1, -1))), j["off"]
+
+
+def band(parts, rest):
+    """late() of track(): each (first, after last, seconds late) of parts, and rest for every other line."""
+    return lambda i: next((v for a, b, v in parts if a <= i < b), rest)
+
+
+def test_a_stretch_the_fine_pass_cuts_in_pieces_moves_as_the_judge_fits_it():
+    """Every line sits 0.45 s early, under "move". Lines 50 to 63 sit 0.9 s early, and lines 64 to 74 0.75 s early. The
+    fine pass cuts the stretch in two, and each piece fails gate(). The judge's change cost fits the 25 anchors as one
+    segment 0.9 s early, which passes "mid", so the third pass moves it. The first two passes left it, and the judge
+    posted it."""
+    cues, ws, speech = track(late=band([(50, 64, -0.9), (64, 75, -0.75)], -0.45))
+    got = align.run(cues, ws)
+    new = starts(cues, got)
+    assert [(r["first"], r["why"]) for r in got["curve"] if r["pass"] == "fine" and r["far"] >= T["move"]] == [(50, "too little"), (64, "too little")]
+    (rec,) = [r for r in got["curve"] if r["pass"] == "judge" and r["moves"]]
+    assert (rec["first"], rec["last"], rec["anchors"], rec["why"]) == (50, 74, 25, "mid")
+    assert moved(got) == list(range(50, 75)) and all(abs(new[i] - (speech[i] + LEAD)) < 0.01 for i in moved(got))
+    assert all(got["curve"][got["moves"][i]["segs"][-1]] is rec for i in moved(got))
+    assert got["judge"]["off"] == []
+
+
+def test_the_third_pass_fits_the_starts_the_judge_sees(monkeypatch):
+    """Every line sits 0.8 s early, every other line 0.3 s more or less. The first pass moves the whole file, which
+    carries half the lines past their speech. The fine pass fits the starts of the first pass as they are. The third
+    pass fits the starts after short_of_speech() stops those lines at their speech, as judged() reads them."""
+    cues, ws, speech = track(late=lambda i: -0.8 + (0.3 if i % 2 else -0.3))
+    seen, real = {}, align.plan
+
+    def spy(cs, at, segs, keys, onsets, most, step):
+        got, recs = real(cs, at, segs, keys, onsets, most, step)
+        seen[step] = ([c[0] for c in cs], got)
+        return got, recs
+    monkeypatch.setattr(align, "plan", spy)
+    got = align.run(cues, ws)
+    one = {i: m for i, (m, _) in seen["whole"][1].items()}
+    two = {i: one.get(i, 0.0) + seen["fine"][1].get(i, (0.0,))[0] for i in set(one) | set(seen["fine"][1])}
+    cut = align.short_of_speech(cues, got["anchors"], two)
+    assert len(one) == len(cues) and sum(abs(cut.get(i, 0.0) - m) > 0.1 for i, m in two.items()) >= 50
+    assert seen["fine"][0] == pytest.approx([c[0] + one.get(i, 0.0) for i, c in enumerate(cues)], abs=1e-9)
+    assert seen["judge"][0] == pytest.approx([c[0] + cut.get(i, 0.0) for i, c in enumerate(cues)], abs=1e-9)
+
+
+@pytest.mark.parametrize("early, rest, moves", [(0.0, 0.2, False), (0.04, 0.24, True)])
+def test_the_third_pass_moves_a_stretch_from_the_move_bar(early, rest, moves):
+    """Every line sits rest seconds early. Lines 50 to 64 sit early + 0.56 s early, and lines 65 to 79 early + 0.48 s.
+    The judge's fit joins the 30 anchors at their median. 0.49 s off stays under "move". 0.53 s off moves with 30
+    anchors as "whole". A stretch under "alert" posts nothing in either case."""
+    cues, ws, speech = track(late=band([(50, 65, -0.56 - early), (65, 80, -0.48 - early)], -rest))
+    got = align.run(cues, ws)
+    assert [(r["first"], r["last"], r["why"]) for r in got["curve"] if r["pass"] == "judge" and r["moves"]] == ([(50, 79, "whole")] if moves else [])
+    assert moved(got) == (list(range(50, 80)) if moves else []) and got["judge"]["off"] == []
+
+
+def test_the_joined_fit_moves_no_anchored_line_away_from_its_speech():
+    """Every line sits 0.45 s early. Lines 50 to 59 and 63 to 72 sit 0.9 s early, and lines 60 to 62 between them sit
+    0.3 s late. The fine pass cuts four pieces that each fail. The judge's fit puts the 23 anchors in one segment 0.9 s
+    early, as three anchors cost less than its change points. Its move would push lines 60 to 62 away from their
+    speech, so they stay, and the 20 lines around them move onto their speech."""
+    cues, ws, speech = track(late=band([(50, 60, -0.9), (60, 63, 0.3), (63, 73, -0.9)], -0.45))
+    got = align.run(cues, ws)
+    new = starts(cues, got)
+    assert [(r["first"], r["last"], r["why"]) for r in got["curve"] if r["pass"] == "judge" and r["moves"]] == [(50, 72, "mid")]
+    assert moved(got) == [*range(50, 60), *range(63, 73)] and all(abs(new[i] - (speech[i] + LEAD)) < 0.01 for i in moved(got))
+
+
+def test_a_stretch_next_to_a_cut_moves_and_the_block_after_it_stays():
+    """Every line sits 0.48 s early. Lines 59 to 66 sit 0.86 s early, and lines 67 to 74 0.72 s early. The audio lacks
+    lines 75 to 77, and lines 78 to 97 sit 12 s late, over "block most". The judge's fit joins the stretch, which
+    passes "mid" with 16 anchors and moves. The block stays "too far" in every pass, and the judge names it."""
+    cues, ws, speech = track(late=band([(59, 67, -0.86), (67, 75, -0.72), (78, 98, 12.0)], -0.48))
+    heard = [x for x in ws[0]["words"] if not any(speech[i] <= x[0] < speech[i] + 1.5 for i in (75, 76, 77))]
+    got = align.run(cues, [dict(ws[0], words=heard)])
+    assert [(r["first"], r["why"]) for r in got["curve"] if r["pass"] == "judge" and r["far"] >= T["move"]] == [(59, "mid"), (78, "too far")]
+    assert moved(got) == list(range(59, 75))
+    assert [(x["first"], x["last"]) for x in got["judge"]["off"]] == [(78, 97)]
 
 
 def unheard_track(gap99, n=120):
