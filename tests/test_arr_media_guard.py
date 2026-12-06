@@ -13850,6 +13850,99 @@ def test_mp3_zeros_pass_at_the_time_of_their_bytes_up_to_0_2_s(tmp_path, setting
         assert audio["byte_time"]["chunk"] == {"packet": 2, "pts": [round(at + 0.048, 3)] * 2}, audio
 
 
+@pytest.mark.parametrize("case", ["after the RIFF end", "inside the RIFF", "a copy that ends elsewhere"])
+def test_an_avi_whose_audio_packets_lie_past_its_riff_end_names_them_in_the_alert(tmp_path, settings, monkeypatch, case):
+    """An AVI with MP3 audio and a cut last frame holds a stray audio chunk of 700 bytes after its RIFF chunk, as an
+    old index can leave. ffmpeg reads those bytes as audio, and mkvmerge stops at the RIFF end, so the proof refuses the
+    copy for its packet count. The copy lacks the last packets of the original, which lie past the RIFF end but for the
+    cut last frame. So the row names the bytes and the packets that start there in riff_tail, and the alert says so in
+    place of the counts. The same chunk inside the RIFF chunk also refuses, and it keeps the refusal's words. So does a
+    copy whose last audio packet is another packet than the one before the lost ones, faked in the read of the copy."""
+    if not (shutil.which("ffmpeg") and shutil.which("mkvmerge")):
+        pytest.skip("needs ffmpeg and mkvmerge")
+    full, path = tmp_path / "full.avi", tmp_path / "Clip.avi"
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24:duration=8", "-f", "lavfi", "-i",
+                "sine=duration=8:sample_rate=48000", "-c:v", "mpeg4", "-vtag", "DX50", "-c:a", "libmp3lame", "-b:a", "192k", str(full)], check=True)
+    avi_cut_audio(full, path, 0, 1, bytes(624), 200)   # 26 ms of zero bytes and a cut last frame
+    junk = bytes((i * 37 + 11) % 251 + 1 for i in range(700))   # no frame sync: 0xff never occurs
+    out = bytearray(path.read_bytes() + b"01wb" + struct.pack("<I", len(junk)) + junk)
+    if case == "inside the RIFF":
+        struct.pack_into("<I", out, 4, len(out) - 8)
+    path.write_bytes(bytes(out))
+    if case == "a copy that ends elsewhere":
+        real = hook.packet_hashes
+
+        def hashes(src, *a, **k):
+            got = real(src, *a, **k)
+            if src != str(path):
+                got[0][1]["md5s"][-16:] = bytes(16)
+            return got
+        monkeypatch.setattr(hook, "packet_hashes", hashes)
+    result, info = converted(path, tmp_path, settings)
+    inside = case != "after the RIFF end"
+    audio = info["proof"][1]
+    assert result.startswith("repack failed: stream audio 1 (mp3) holds ") and audio["new_count"] < audio["count"], (result, audio)
+    # 500 of the 700 bytes start a packet. ffmpeg fills the cut last frame with the other 200, and mkvmerge drops it.
+    assert audio["count"] - audio["new_count"] == 2 and audio.get("riff_tail") == (None if inside else {"bytes": 708, "packets": 1}), audio
+    finding = {"container": "AVI", "why": result.partition(": ")[2], "causes": hook.repack_causes(info["proof"])}
+    words = "The AVI file holds 708 bytes after its end, and players read them as audio. The MKV copy leaves them out."
+    assert hook.unmarked(hook.FINDINGS["repack"][1](finding, "done")) == "Couldn't convert the AVI file to MKV, so the original was kept. " + \
+        (f"{finding['why'][0].upper()}{finding['why'][1:]}." if inside else words)
+
+
+def test_an_avi_copy_that_lost_a_packet_in_the_middle_names_no_cause(tmp_path, settings, monkeypatch):
+    """An AVI whose MP3 audio ends in silence, so its last frames hold the same bytes, has a stray audio chunk of 700
+    bytes after its RIFF chunk. The read of the copy is faked to lose audio packet 100 too. The copy still ends on a
+    packet equal to the one before the lost ones, but its packets after packet 0 differ from the original's. So the row
+    names no cause, and the alert keeps the refusal's words."""
+    if not (shutil.which("ffmpeg") and shutil.which("mkvmerge")):
+        pytest.skip("needs ffmpeg and mkvmerge")
+    full, path = tmp_path / "full.avi", tmp_path / "Clip.avi"
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24:duration=8", "-f", "lavfi", "-i",
+                "sine=duration=5:sample_rate=48000,apad=whole_dur=8", "-c:v", "mpeg4", "-vtag", "DX50", "-c:a", "libmp3lame", "-b:a", "192k",
+                str(full)], check=True)
+    junk = bytes((i * 37 + 11) % 251 + 1 for i in range(700))   # no frame sync: 0xff never occurs
+    path.write_bytes(full.read_bytes() + b"01wb" + struct.pack("<I", len(junk)) + junk)
+    real = hook.packet_hashes
+
+    def hashes(src, *a, **k):
+        got = real(src, *a, **k)
+        if src != str(path) and 1 in got[0]:
+            del got[0][1]["md5s"][1600:1616]
+            got[0][1]["count"] -= 1
+        return got
+    monkeypatch.setattr(hook, "packet_hashes", hashes)
+    result, info = converted(path, tmp_path, settings)
+    audio = info["proof"][1]
+    assert result.startswith("repack failed: stream audio 1 (mp3) holds ") and "riff_tail" not in audio, (result, audio)
+    finding = {"container": "AVI", "why": result.partition(": ")[2], "causes": hook.repack_causes(info["proof"])}
+    assert hook.unmarked(hook.FINDINGS["repack"][1](finding, "done")) == \
+        f"Couldn't convert the AVI file to MKV, so the original was kept. {finding['why'][0].upper()}{finding['why'][1:]}."
+
+
+def test_riff_tail_counts_packets_past_the_last_riff_chunk(tmp_path):
+    """The walk takes RIFF AVI, then each RIFF AVIX after it, with the pad byte after a chunk of odd size, and stops at
+    a chunk of another kind. The bytes count only when the lost packets are the packets past that end and at most one
+    before them. A file that cannot be read gives None."""
+    riff = lambda kind, data: b"RIFF" + struct.pack("<I", 4 + len(data)) + kind + data + b"\0" * (len(data) & 1)
+    body = riff(b"AVI ", b"") + riff(b"AVIX", b"x")   # 12 bytes, then 13 and a pad byte: the chunks end at 26
+    path = tmp_path / "a.avi"
+    for tail, places, n, want in (
+            (b"t" * 30, [10, 26, 40], 2, {"bytes": 30, "packets": 2}),
+            (b"t" * 30, [10, 25, 40], 1, {"bytes": 30, "packets": 1}),   # byte 25 is the pad byte
+            (b"t" * 30, [10, 20, 40], 2, {"bytes": 30, "packets": 1}),   # and the cut last frame before them
+            (b"t" * 30, [10, 20, 40], 3, None),   # two lost packets lie inside
+            (b"t" * 30, [10, 26, 40], 1, None),   # one packet lost, two past the end
+            (b"t" * 30, [10, 20, 24], 1, None),   # no packet past the end
+            (riff(b"AVI ", b"t" * 18), [10, 30], 1, {"bytes": 30, "packets": 1}),   # a second RIFF AVI ends the walk
+            (b"", [10, 20], 1, None)):   # no bytes after the end
+        path.write_bytes(body + tail)
+        assert hook.riff_tail(str(path), ([], places), n) == want, (tail[:12], places, n)
+    path.write_bytes(riff(b"AVIX", b"") + b"t" * 20)   # a file that does not start with RIFF AVI
+    assert hook.riff_tail(str(path), ([], [15, 20]), 2) is None
+    assert hook.riff_tail(str(tmp_path / "gone.avi"), ([], [15, 20]), 2) is None
+
+
 @pytest.mark.parametrize("block, ms, fault", [
     (576, 0, None),   # a header of 576-byte blocks, one MP3 frame each: ffmpeg times packet 1 by its bytes
     (1, 0, None),     # a header of bytes: ffmpeg times packet 2, the first of the next chunk, by its bytes

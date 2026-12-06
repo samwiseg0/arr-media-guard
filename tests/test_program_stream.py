@@ -242,3 +242,114 @@ def test_two_pictures_at_one_time_get_no_kept_times(tmp_path):
     times = hook.packet_hashes(str(path), [0], {}, [], str(tmp_path), 600, genpts=True)[0][0]["times"]
     assert len(set(times)) < len(times), times
     assert hook.kept_times(str(path), hook.mkvmerge(str(path)), hook.ff_streams(str(path))[1], set(), str(tmp_path)) == []
+
+
+SEQ, GOP, END = b"\x00\x00\x01\xb3", b"\x00\x00\x01\xb8", b"\x00\x00\x01\xb7"   # MPEG-1 video start codes
+
+
+def repeated(folder, shape):
+    """A program stream of 8 s at film_path(folder): MPEG-1 video at 29.97 fps that opens with its 12-byte sequence header
+    twice and ends with a packet of a sequence header and an end code, and MP2. mkvmerge writes one of the two headers
+    and drops the last packet. shape "open" opens with an open GOP (broken_link) whose 2 B-frames show before the
+    I-frame, and the audio starts at the I-frame. shape "other" gives the first copy another bit rate, so the two
+    headers differ. setts gives the first I-frame its display time and the last I-frame its PTS, which a read of the
+    raw video lacks. -f dvd adds a navigation stream 0."""
+    es, mp2, raw, path = folder / "open.m1v", folder / "a.mp2", folder / "rep.m1v", film_path(folder)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=352x240:rate=30000/1001:duration=8", "-c:v", "mpeg1video",
+                    "-b:v", "1M", "-g", "15", "-bf", "2", "-flags", "-cgop", "-f", "mpeg1video", str(es)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=8", "-c:a", "mp2",
+                    "-b:a", "192k", str(mp2)], check=True)
+    data = es.read_bytes()
+    k = [i for i in range(len(data)) if data.startswith(SEQ, i)][2 if shape == "open" else 0]
+    g = data.find(GOP, k)
+    seq, cut = data[k:g], bytearray(data[k:])
+    if shape == "open":
+        cut[g - k + 7] |= 0x20   # broken_link 1
+    first = bytes(seq[:8]) + bytes([seq[8] ^ 1]) + bytes(seq[9:]) if shape == "other" else seq
+    raw.write_bytes(first + bytes(cut).removesuffix(END) + seq + END)
+    n = subprocess.run(["ffmpeg", "-v", "error", "-fflags", "+genpts", "-r", "30000/1001", "-i", str(raw), "-map", "0:v", "-c", "copy", "-f", "framemd5",
+                        "-"], capture_output=True, text=True, check=True).stdout.count("\n0,")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-fflags", "+genpts", "-r", "30000/1001", "-i", str(raw), "-itsoffset",
+                    "0.1001" if shape == "open" else "0.0334", "-i", str(mp2), "-map", "0:v", "-map", "1:a", "-c", "copy", "-bsf:v",
+                    f"setts=pts=if(eq(N\\,0)\\,PTS+{3 if shape == 'open' else 1}\\,if(eq(N\\,{n - 3})\\,DTS+2\\,PTS))", "-f", "dvd", str(path)], check=True)
+    return path
+
+
+@pytest.mark.parametrize("shape", ["closed", "open", "other", "changed", "short", "unread"])
+def test_a_video_header_written_twice_names_the_cause_in_the_alert(tmp_path, monkeypatch, shape):
+    """mkvmerge writes one of two equal sequence headers in packet 0 and drops the last packet, so the proof refuses
+    the copy for its packet count. The row names the bytes of the header in header_repeat, and the alert names the
+    repeated header in place of the counts. The open GOP also moves the video start in ffmpeg's read of the copy, and
+    that refusal keeps its words. Two headers that differ keep the refusal's words. So does a copy whose second video
+    packet differs, and a copy that lacks its last two video packets, each faked in the read of the copy. A read of
+    packet 0 that fails names no cause, and the refusal keeps its words and its fields."""
+    path = repeated(tmp_path, shape if shape in ("open", "other") else "closed")
+    real = hook.packet_hashes
+
+    def hashes(src, *a, **k):
+        got = real(src, *a, **k)
+        if src != str(path):
+            x = got[0][min(got[0])]
+            if shape == "changed":
+                x["md5s"][16:32] = bytes(16)
+            else:
+                del x["md5s"][-16:]
+                x["count"] -= 1
+        return got
+
+    def unread(*a, **k):
+        raise RuntimeError("ffmpeg did not read the first packets of rep.mkv")
+    if shape in ("changed", "short"):
+        monkeypatch.setattr(hook, "packet_hashes", hashes)
+    if shape == "unread":
+        monkeypatch.setattr(hook, "packet_data", unread)
+    result, info = convert(path)
+    plain = shape not in ("closed", "open")
+    video = info["proof"][0]
+    assert result.startswith("repack failed: stream video 1 (mpeg1video) holds ") and \
+        video["new_count"] == video["count"] - (2 if shape == "short" else 1), (result, video)
+    assert video.get("header_repeat") == (None if plain else 12), video
+    refusals = info["refusals"]
+    assert len(refusals) == (2 if shape == "open" else 1), refusals
+    finding = {"container": "MPEG program stream", "why": result.partition(": ")[2], "causes": hook.repack_causes(info["proof"]),
+               **({"refusals": refusals} if len(refusals) > 1 else {})}
+    said = [f"{refusals[0][0].upper()}{refusals[0][1:]}." if plain else
+            "The MPEG file opens with its video settings written twice, and the MKV copy writes them once. AMG has no rule that proves such a copy "
+            "matches."]
+    said += ["Stream audio 2 starts +0.000 s from the video in the new file, +0.067 s in the original."] if shape == "open" else []
+    assert hook.unmarked(hook.FINDINGS["repack"][1](finding, "done")) == " ".join(
+        ["Couldn't convert the MPEG program stream file to MKV, so the original was kept.", *said])
+
+
+HEAD = SEQ + bytes(range(8)) + b"\x11" * 64   # a sequence header with an intra matrix, 76 bytes
+EXT = b"\x00\x00\x01\xb5\x14\x8a\x00\x01\x00\x00"   # a sequence extension of MPEG-2
+PIC = GOP + b"\x00\x08\x00\x40" + b"\x00\x00\x01\x00\x00\x0f\xff\xf8" + b"\x00\x00\x01\x01" + b"\x55" * 40   # a GOP header and a picture
+
+
+@pytest.mark.parametrize("old, new, size", [
+    (HEAD + HEAD + PIC, HEAD + PIC, 76),
+    (HEAD + EXT + HEAD + EXT + PIC, HEAD + EXT + PIC, 86),
+    (HEAD + HEAD[:-1] + b"\x12" + PIC, HEAD[:-1] + b"\x12" + PIC, None),   # two other headers
+    (HEAD + HEAD[:-1] + b"\x12" + PIC, HEAD + PIC, None),
+    (HEAD + HEAD + PIC, PIC, None),   # both left out
+    (HEAD + HEAD + PIC, HEAD + PIC[:-1] + b"\x56", None),   # a picture byte changed
+    (HEAD + PIC, HEAD + PIC, None),   # one header
+    (HEAD + PIC + HEAD + PIC, HEAD + PIC, None),   # the second copy holds a picture too
+    (PIC, PIC[8:], None),   # no header
+    (HEAD + HEAD + PIC, HEAD + HEAD + PIC, None),   # the same packet
+])
+def test_repeated_header_takes_only_one_equal_header_left_out(monkeypatch, old, new, size):
+    """repeated_header() reads packet 0 of each file. It gives the header's size only when the new packet is the old
+    one with one of two equal copies of a sequence header, with its extension, left out byte for byte."""
+    monkeypatch.setattr(hook, "packet_data", lambda path, index, bsf, n, timeout: {"src": old, "tmp": new}[path])
+    assert hook.repeated_header("src", "tmp", 0, 0, 1) == size
+
+
+@pytest.mark.parametrize("error", [RuntimeError("ffmpeg did not read the first packets"), OSError(5, "Input/output error"),
+                                   subprocess.TimeoutExpired(["ffmpeg"], 1)])
+def test_repeated_header_names_no_cause_when_a_read_fails(monkeypatch, error):
+    """A read of packet 0 that raises gives None, so prove() keeps its refusal."""
+    def fail(*a, **k):
+        raise error
+    monkeypatch.setattr(hook, "packet_data", fail)
+    assert hook.repeated_header("src", "tmp", 0, 0, 1) is None

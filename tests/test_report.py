@@ -51,6 +51,7 @@ RESTORED = {"name": "Radarr", "came": ["Film A (1979) HDTV-720p.mp4"], "linked":
 NOTHING_BACK = {"name": "Radarr", "came": [], "linked": True, "own_copy": True, "others": 0, "stayed": "the recycle bin copy changed since its check"}
 LANGS = {"a1": "eng", "a2": "eng", "s1": "eng", "s2": "spa", "s3": "eng"}   # the language of each track place, see report.track_langs()
 IMPORT = {"name": "Check", "value": "Import check", "inline": True}   # the inline field of an alert of an import
+CHAPTER_LINE = "[matroska,webm @ 0x55d0c0a1b2c0] Chapter end time 2553676000000 before start 2553717000000"   # see decide.CHAPTER
 
 # (finding, alert title, color, text in the done tense). LANGS names the track languages.
 FINDINGS = [
@@ -253,6 +254,22 @@ FINDINGS = [
      "conversion to MKV left them out, and the files were left beside the video as they are. For Film A (1979).2.srt, mkvmerge stops reading the "
      "file at line 7, so the MKV would lose every line after it. For Film A (1979).3.srt, mkvmerge stops reading the file at line 12, so the MKV "
      "would lose every line after it. The MKV would lose some of the lines of Film A (1979).1.srt or show them wrong."),
+    # The cause of a refusal in plain words, in place of the refusal. Another refusal keeps its words.
+    ({"kind": "repack", "container": "AVI", "why": "stream audio 1 (mp3) holds 9 packets in the new file, 11 in the original",
+      "causes": [{"refusal": "stream audio 1 (mp3) holds 9 packets in the new file, 11 in the original", "stream": "audio 1",
+                  "riff_tail": {"bytes": 356, "packets": 1}}]}, "Conversion to MKV failed", "amber",
+     "Couldn't convert the AVI file to MKV, so the original was kept. The AVI file holds 356 bytes after its end, and players read them as audio. "
+     "The MKV copy leaves them out."),
+    ({"kind": "repack", "container": "MPEG program stream", "why": "x",
+      "refusals": ["stream video 0 (mpeg1video) holds 9 packets in the new file, 10 in the original",
+                   "stream audio 1 starts +0.000 s from the video in the new file, +0.067 s in the original"],
+      "causes": [{"refusal": "stream video 0 (mpeg1video) holds 9 packets in the new file, 10 in the original", "stream": "video 0", "header_repeat": 12}]},
+     "Conversion to MKV failed", "amber", "Couldn't convert the MPEG program stream file to MKV, so the original was kept. The MPEG file opens with "
+     "its video settings written twice, and the MKV copy writes them once. AMG has no rule that proves such a copy matches. Stream audio 1 starts "
+     "+0.000 s from the video in the new file, +0.067 s in the original."),
+    ({"kind": "repack", "container": "AVI", "why": "the packet data of stream video 0 (mpeg4) differ",
+      "causes": [{"refusal": "another refusal", "stream": "audio 1", "riff_tail": {"bytes": 356, "packets": 1}}]}, "Conversion to MKV failed", "amber",
+     "Couldn't convert the AVI file to MKV, so the original was kept. The packet data of stream video 0 (mpeg4) differ."),
 ]
 
 # (action, the end it gives the title of broken audio, its text). Each text ends with the restore, see restored().
@@ -634,6 +651,24 @@ SUB_LINES = [
     ({"code": "off", "track": "s2", "ref": "s1", "ref_off": True, "why": "the cues are off", "offsets": [-0.2, -0.3, -0.2, -0.2, -0.3, -0.2, -1.1,
       -1.0, -1.1, -1.1], "unfixed": None}, "The Spanish subtitles (track 2) are out of sync compared with the speech by different amounts in "
      "different parts of the file, between 0.2 s and 1.1 s early. One shift can't fix that, so they were left as they are.", None),
+    # A remux that failed only on ffmpeg's line for an inverted chapter names it. Any other line keeps the plain words.
+    ({"code": "not_retimed", "tracks": ["s1"], "block": {"code": "remux"},
+      "result": f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}"},
+     "The English subtitles (track 1) need new times, but rewriting the file failed. A chapter in the file ends before it starts. The original "
+     "file was not changed.",
+     "The English subtitles (track 1) need new times. --apply would remux the file."),
+    ({"code": "not_retimed", "tracks": ["s1"], "block": {"code": "remux"},
+      "result": f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}\n[matroska,webm @ 0x55d0c0a1b2c0] Read error"},
+     "The English subtitles (track 1) need new times, but rewriting the file failed. The original file was not changed.",
+     "The English subtitles (track 1) need new times. --apply would remux the file."),
+    ({"code": "not_retimed", "tracks": ["s1"], "block": {"code": "remux"}, "result": f"subtitle remux failed: ffmpeg exited 1: {CHAPTER_LINE}"},
+     "The English subtitles (track 1) need new times, but rewriting the file failed. The original file was not changed.",
+     "The English subtitles (track 1) need new times. --apply would remux the file."),
+    ({"code": "garbled", "tracks": ["s2"], "repair": True, "flags_off": True, "result": f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}",
+      "block": {"code": "remux"}, "hardlinked": False},
+     "The Spanish subtitles (track 2) show garbled characters, but rewriting the file failed. A chapter in the file ends before it starts. The "
+     "original file was not changed.",
+     "The Spanish subtitles (track 2) show garbled characters. --apply would remux the file."),
 ]
 
 def test_every_template_has_a_golden():
@@ -1431,6 +1466,40 @@ def test_a_marker_that_a_failed_post_dropped_after_the_claim_is_new(posted, monk
     assert rerun(REFUSED) == ["sent"] and list(h.store.items("alert").values()) == [hashlib.sha1(h.reason(REFUSED, decision()).encode()).hexdigest()]
 
 
+CHAPTER_FAILED = f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}"   # a rewrite that failed on an inverted chapter only
+AVI_LOST = "stream audio 1 (mp3) holds 9 packets in the new file, 11 in the original"
+PS_LOST = "stream video 0 (mpeg1video) holds 9 packets in the new file, 10 in the original"
+
+
+@pytest.mark.parametrize("f, old, new", [
+    ({"kind": "repack", "container": "AVI", "why": AVI_LOST,
+      "causes": [{"refusal": AVI_LOST, "stream": "audio 1", "riff_tail": {"bytes": 356, "packets": 1}}]},
+     f'{{"why": "{AVI_LOST}"}}',
+     f'{{"causes": [{{"refusal": "{AVI_LOST}", "riff_tail": {{"bytes": 356, "packets": 1}}, "stream": "audio 1"}}], "why": "{AVI_LOST}"}}'),
+    ({"kind": "repack", "container": "MPEG program stream", "why": PS_LOST, "causes": [{"refusal": PS_LOST, "stream": "video 0", "header_repeat": 12}]},
+     f'{{"why": "{PS_LOST}"}}', f'{{"causes": [{{"header_repeat": 12, "refusal": "{PS_LOST}", "stream": "video 0"}}], "why": "{PS_LOST}"}}'),
+    ({"kind": "subtiming", "lines": [{"code": "not_retimed", "tracks": ["s3", "s1"], "result": CHAPTER_FAILED}, dict(OFF_S1["lines"][0], track="s5")]},
+     '[{"code": "not_retimed", "tracks": ["s1", "s3"]}, {"code": "off", "ref": null, "track": "s5"}]',
+     '[{"cause": "chapter", "code": "not_retimed", "tracks": ["s1", "s3"]}, {"code": "off", "ref": null, "track": "s5"}]'),
+    ({"kind": "submatch", "lines": [{"code": "garbled", "tracks": ["s2"], "repair": True, "flags_off": True, "result": CHAPTER_FAILED,
+                                     "block": {"code": "remux"}}]},
+     '[{"code": "garbled", "tracks": ["s2"]}]', '[{"cause": "chapter", "code": "garbled", "tracks": ["s2"]}]'),
+    # no cause in the words: the reason of 2.26.2
+    ({"kind": "repack", "container": "AVI", "why": AVI_LOST}, f'{{"why": "{AVI_LOST}"}}', None),
+    ({"kind": "subtiming", "lines": [{"code": "not_retimed", "tracks": ["s1"], "result": f"{CHAPTER_FAILED}\n[matroska,webm @ 0x55d0c0a1b2c0] Read error"}]},
+     '[{"code": "not_retimed", "tracks": ["s1"]}]', None),
+    ({"kind": "submatch", "lines": [dict(STAYS, gone=True, result=CHAPTER_FAILED)]}, '[{"code": "stays", "track": "s1"}]', None)])
+def test_an_alert_that_names_a_new_cause_posts_once_more(posted, f, old, new):
+    """Owner 2026-12-06: a file whose alert now names the cause of a refused conversion or of a failed rewrite posts
+    once more with those words. old is the reason that 2.26.2 gave the finding, so the marker of its alert holds it. A
+    finding whose words name no cause keeps that reason, so it stays quiet. A stays sentence of the same failed rewrite
+    names no chapter."""
+    assert h.reason(f, decision()) == (new or old)
+    h.store.add("alert", hashlib.sha1(f'{f["kind"]}|{REFUSED_PATH}|7'.encode()).hexdigest(), hashlib.sha1(old.encode()).hexdigest())
+    assert [rerun(f), rerun(f)] == ([["sent"], ["already sent"]] if new else [["already sent"]] * 2)
+    assert len(posted.titles) == (1 if new else 0)
+
+
 def test_a_held_alert_posts_by_its_reason_and_one_of_an_older_release_by_its_marker(posted):
     """An import holds a timing alert with its reason. post_held() posts it once, and a deep analysis that finds the same
     reason stays quiet. An alert that 2.23.1 held has no reason, so any marker of its file, kind and size holds it."""
@@ -1932,7 +2001,7 @@ STOPPED = {"findings": {14: "Converting to MKV", 15: "Replacing the file", 16: "
                         22: "Writing the file", 23: "Writing the file", 24: "Writing the file", 25: "Writing the file",
                         32: "Writing the file", 33: "Writing the file", 40: "Writing the file", 41: "Writing the file", 45: "Writing the file",
                         46: "Writing the file", 47: "Writing the file", 48: "Writing the file", 49: "Writing the file", 50: "Writing the file",
-                        59: "Writing the file"},
+                        59: "Writing the file", 62: "Converting to MKV", 63: "Converting to MKV", 64: "Converting to MKV"},
            "actions": {5: "Replacing the file", 8: "Replacing the file", 10: "Replacing the file", 11: "Replacing the file",
                        15: "Replacing the file", 16: "Replacing the file", 19: "Replacing the file"},
            "sub_lines": {1: "Writing the file", 4: "Writing the file", 5: "Writing the file", 6: "Writing the file",
@@ -1945,7 +2014,8 @@ STOPPED = {"findings": {14: "Converting to MKV", 15: "Replacing the file", 16: "
                          48: "Finding the shift", 49: "Finding the shift", 50: "Finding the shift", 51: "Finding the shift",
                          52: "Finding the shift", 53: "Finding the shift", 54: "Finding the shift", 56: "Writing the file", 57: "Writing the file",
                          58: "Writing the file", 59: "Writing the file", 61: "Testing the fix", 64: "Writing the file", 71: "Testing the fix",
-                         72: "Finding the shift"}}
+                         72: "Finding the shift", 73: "Writing the file", 74: "Writing the file", 75: "Writing the file",
+                         76: "Writing the file"}}
 
 
 def test_every_alert_code_has_its_step():

@@ -740,6 +740,8 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
     its packet data, else None. No stream is ever decoded. A refusal of one stream lets the proof of the others go on.
     The list refusals, when given, takes the why of every refusal in order, the refusal's own first. --force-convert
     must cover each of them, see convert.convert(). Only a refusal before the streams pair ends the proof at once.
+    A row refused for its packets may name the cause for the alert, see riff_tail() and repeated_header(). The
+    refusal stays.
 
     The k-th video, audio and subtitle stream of src pairs with the k-th of its kind in tmp, and each sidecar with one
     of the subtitle streams after them. A cover picture is no stream. A pair must keep its codec, its count of packets
@@ -1083,6 +1085,14 @@ def prove(src, tmp, subs, folder, captions=None, dropped=(), retimed=None, absol
             proof[-1]["new_count"] = y["count"]   # the alert of a failed conversion names the packets lost, see skipped_audio()
         elif x["digest"] != y["digest"]:
             why, bad = f"the packet data of stream {name} ({s['codec_name']}) differ", s["index"]
+        # The cause of a packet refusal that the alert names in plain words, see report.failed_repack(). The refusal stays.
+        xm, ym = x.get("md5s"), y.get("md5s")
+        if bad is not None and fam == "avi" and xm and ym and x["count"] > y["count"] > 0 and xm[16:16 * y["count"]] == ym[16:] \
+                and (tail := riff_tail(src, pa.get(s["index"]), x["count"] - y["count"])):   # every packet after packet 0 up to the lost ones
+            proof[-1]["riff_tail"] = tail
+        if bad is not None and fam == "mpeg" and s["codec_name"] in ("mpeg1video", "mpeg2video") and x["count"] - y["count"] in (0, 1) and \
+                y["count"] and xm and ym and xm[16:16 * y["count"]] == ym[16:] and (rep := repeated_header(src, tmp, s["index"], t["index"], timeout)):
+            proof[-1]["header_repeat"] = rep
         if not why and (walked := next((f"the {side}" for side, z in (("original", x), ("new file", y)) if "walked" in z), None)):
             z, f = (x, fa) if walked == "the original" else (y, fb)
             how = "block walk" if f.startswith("matroska") else "sample table" if f.startswith("mov") else "PES walk"
@@ -1597,6 +1607,51 @@ def junk_head(src, tmp, i, k, bsf, timeout, n, sizes):
     if head.startswith(JUNK_HEADERS):
         return "header" if len(head) <= JUNK_HEADER_MAX else None
     return "zero" if not head.strip(b"\0") else "cut" if len(head) < sizes[0] and not sync(head) else None
+
+
+def riff_tail(path, places, n):
+    """{bytes, packets} of the bytes after the RIFF chunks of the AVI path, else None. It gives them only when the n
+    packets of a stream that the new file lacks are the packets that start there and at most one before them. places
+    is the stream's packet_places() entry. The RIFF chunks are RIFF AVI, then each RIFF AVIX after it. A chunk of odd
+    size ends with a pad byte. The walk stops at the first chunk of another kind. bytes counts the bytes after the last
+    chunk, and packets counts the packets that start there. ffmpeg reads such bytes as packets, and mkvmerge stops at
+    the end of the chunks. ffmpeg also fills a cut last frame up to its size with them, and mkvmerge drops that frame.
+    So the cut frame is the one packet before them. prove() checks that the new file holds every packet of the
+    original after packet 0 in order, up to the lost ones. Packet 0 may differ, because mkvmerge drops bytes before
+    the first frame, such as zero bytes. A read that fails gives None, and the refusal keeps its words."""
+    try:
+        with open(path, "rb") as f:
+            size, end = os.fstat(f.fileno()).st_size, 0
+            while end + 12 <= size:
+                f.seek(end)
+                h = f.read(12)
+                if h[:4] != b"RIFF" or h[8:12] != (b"AVIX" if end else b"AVI "):
+                    break
+                k = int.from_bytes(h[4:8], "little")
+                end += 8 + k + (k & 1)
+    except OSError:
+        return None
+    past = sum(p >= end for p in places[1]) if places and 0 < end < size else 0
+    return {"bytes": size - end, "packets": past} if past and n - past in (0, 1) else None
+
+
+SEQ_HEADER = b"\x00\x00\x01\xb3"   # the start code of an MPEG-1 or MPEG-2 video sequence header
+
+
+def repeated_header(src, tmp, i, k, timeout):
+    """The size in bytes of the sequence header that packet 0 of the MPEG-1 or MPEG-2 video stream i of src holds twice
+    in a row, else None. Packet 0 of stream k of tmp must be that packet with one of the two left out, byte for byte.
+    The two copies must be equal and hold a sequence header and its extension only. mkvmerge writes one of them.
+    prove() reads one packet of each file for the alert of a refusal, and the refusal stays. A read that fails gives
+    None, and the refusal keeps its words."""
+    try:
+        old, new = packet_data(src, i, None, 1, timeout), packet_data(tmp, k, None, 1, timeout)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return None
+    a = old.find(SEQ_HEADER)
+    b = old.find(SEQ_HEADER, a + 4) if a >= 0 else -1
+    units = {m[1] for m in re.finditer(rb"\x00\x00\x01(.)", old[a:b], re.S)} if b > a else {b"?"}
+    return b - a if units <= {b"\xb3", b"\xb5"} and old[a:b] == old[b:2 * b - a] and new == old[:a] + old[b:] else None
 
 
 def annexb_units(data):

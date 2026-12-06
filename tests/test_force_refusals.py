@@ -71,6 +71,24 @@ def test_the_alert_of_a_refused_conversion_names_every_refused_stream(env, monke
     assert hook.unmarked(hook.FINDINGS["repack"][1](one, "done")) == f"Couldn't convert the MP4 file to MKV, so the original was kept. {VIDEO[0].upper()}{VIDEO[1:]}."
 
 
+def test_the_alert_names_the_cause_of_a_refusal_in_its_place(env, monkeypatch):
+    """A proof row that names the cause of its refusal goes into the finding with that refusal, and the alert says the
+    cause in place of the refusal, see report.CAUSES. Every other refusal keeps its sentence."""
+    mp4_films(env, monkeypatch, 1)
+    rows = [{"stream": "video 0", "match": False, "refused": VIDEO, "header_repeat": 12}, {"stream": "audio 1", "match": False, "refused": AUDIO}]
+
+    def prove(src, tmp, subs, folder, captions=None, refusals=None, **kw):
+        refusals.extend((VIDEO, AUDIO))
+        return (0, VIDEO), rows
+    monkeypatch.setattr(hook, "prove", prove)
+    hook.main(["--backfill", "radarr", "--convert", "--apply", "--ids", "7"])
+    (f,) = last(env)["findings"]
+    assert f["causes"] == [{"refusal": VIDEO, "stream": "video 0", "header_repeat": 12}], f
+    assert hook.unmarked(hook.FINDINGS["repack"][1](f, "done")) == (
+        "Couldn't convert the MP4/QuickTime file to MKV, so the original was kept. The MPEG file opens with its video settings written twice, and "
+        "the MKV copy writes them once. AMG has no rule that proves such a copy matches. The packet data of stream audio 1 (aac) differ.")
+
+
 @pytest.fixture(scope="module")
 def two_off(tmp_path_factory):
     """a.mkv and b.mkv, 4 s each, H.264 and AAC, with other pictures and another tone in b. a.mp4 is a.mkv with a timed

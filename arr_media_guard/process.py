@@ -459,7 +459,8 @@ def conversion(ctx):
     if got == "repack_failed":   # one embed, like a failed flag edit. A skip, a dry run or a changed original posts nothing.
         failed = {"kind": "repack", "container": container, "why": result.partition(": ")[2][:200],
                   **({"skipped": s} if (s := rec["repack"].get("skipped_audio")) else {}),
-                  **({"refusals": [x[:200] for x in r]} if len(r := rec["repack"].get("refusals") or []) > 1 else {})}   # each refused stream
+                  **({"refusals": [x[:200] for x in r]} if len(r := rec["repack"].get("refusals") or []) > 1 else {}),   # each refused stream
+                  **({"causes": c} if (c := report.repack_causes(rec["repack"].get("proof"))) else {})}
     if not would and review:
         convert.convert_list(ctx.app, rec)
     damage = rec["repack"].get("damage")

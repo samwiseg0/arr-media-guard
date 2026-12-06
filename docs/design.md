@@ -290,7 +290,10 @@ certain or a doubt, as the cap that stops a video window. A cover alert names th
 counted, and a track that the time left did not read drops out. A path in a work folder and the address in an ffmpeg log
 line are new in each run, so the reason leaves them out, see `report.PER_RUN`. Some reasons are prose, as the refusal text
 of a conversion, the text of a failed header repair and the line of a damaged file. A release that rewords such a text
-posts each of those files again on its next rerun. A marker of 2.23.1 or older holds no reason. It counts as the same
+posts each of those files again on its next rerun. The cause that a refused conversion names, see "The cause of a
+refusal in plain words", is a fact of its reason. So is the cause of a failed rewrite that a subtitle sentence names,
+see "An inverted chapter". A file whose alert gains such a cause posts once more on its next rerun. A finding with no cause
+keeps its reason, so no other file posts again. A marker of 2.23.1 or older holds no reason. It counts as the same
 reason and takes the reason of the rerun, so an upgrade posts no old problem again. A failed post drops the marker
 only while it holds the reason of that post. So a reason that another process sent stays, and the old reason may post
 once more.
@@ -336,7 +339,7 @@ no fix tried shows Check alone. A held alert keeps the fields the import gave it
 `report.fix_post()`. A test fails when a finding kind, action code or sentence code has no step.
 
 **Plain words.** A subtitle remux that failed reads "rewriting the file failed" in the alert, see `report.remux_why()`,
-and ends with "The original file was not changed." A failed header repair and a failed garbled-text repair end with the
+and ends with "The original file was not changed." An inverted chapter adds its cause, see "An inverted chapter". A failed header repair and a failed garbled-text repair end with the
 same sentence. The decision line keeps its error in `subremux.result`. A skip keeps its own reason, such as low space or
 a second hard link. A timing alert of an apply with a sentence of a failed remux has the title "Rewrite failed", and
 that sentence comes first, see `report.failed_write()`. A skip and a dry run keep "Subtitles out of sync".
@@ -579,7 +582,10 @@ before any frame. Every demuxer logs the same text. A chapter's times hold no fr
 The windows, the audio samples and the read pass of the whole-file check leave it out, see `decide.CHAPTER`. Only the
 whole line matches, so any other demuxer line still counts. A HandBrake 0.10.2 episode held such a chapter, and up to
 2.26.1 its clean video read as "broken at 3 of 3 places checked". The proof of a remux keeps the line, see
-`proof.bad_lines()`, so a subtitle rewrite of such a file still fails and the file stays as it is.
+`proof.bad_lines()`, so a subtitle rewrite of such a file still fails and the file stays as it is. When that line is
+the only error of the failed rewrite, the alert adds "A chapter in the file ends before it starts." after "rewriting
+the file failed", see `report.chapter_failed()`. A timing and a garbled-text sentence add the cause to their reason,
+see `report.CAUSE_LINES`, so a file that got the alert before posts once more on its next rerun.
 
 Each window logs the steps between its frames in `steps`. The check holds the steps of the three windows against
 their median, as the header repair does. See "A variable frame rate" under "Header repair". Here a step of a whole
@@ -2007,6 +2013,25 @@ it. A refusal for fewer packets in the new file names the packets the copy lost 
 refusal, as in "The AVI file is damaged near 14:44, and the copy lost 8 of 121436 video packets." The
 decision line keeps the skip in `repack.skipped_audio`, and each proof row refused for its
 packet count keeps the count of the new file in `new_count`. Only the words change. The file never re-grabs for it.
+
+**The cause of a refusal in plain words.** Two packet refusals have a known cause. The proof row names it, and the
+alert says it in place of the refusal, see `report.CAUSES`. Each other refusal keeps its sentence. The refusal and its
+words in the decision line stay the same, so `--force-convert` stays the same too. The finding keeps the cause in
+`causes`, which is a fact of the alert's reason. So a file that got the alert before posts once more on its next
+rerun, with the cause.
+A read for the cause that fails names no cause, and the refusal keeps its words.
+- An AVI holds bytes after the end of its RIFF chunks, such as a piece of an old index. ffmpeg reads them as packets,
+  and mkvmerge stops at that end. The row names the bytes and the packets that start there in `riff_tail`, see
+  `proof.riff_tail()`. The copy must hold every packet of the original after packet 0 in order, up to the lost ones.
+  The lost ones must be the packets past the end and at most one before them. mkvmerge can drop bytes before the
+  first frame, such as zero bytes, so packet 0 may differ. ffmpeg fills a cut last frame up to its size with those bytes, and mkvmerge drops that
+  frame. The alert reads "The AVI file holds 356 bytes after its end, and players read them as audio. The MKV copy
+  leaves them out."
+- The video of an MPEG program stream opens with two equal sequence headers in packet 0, and mkvmerge writes one. The
+  row names the size of the header in `header_repeat`, see `proof.repeated_header()`. Every other packet must match in
+  order, and the copy may lack the last packet. The alert reads "The MPEG file opens with its video settings written
+  twice, and the MKV copy writes them once. AMG has no rule that proves such a copy matches." The read only names the
+  cause. It never lets a copy pass.
 
 The re-grab uses the steps and safeguards of "Broken audio". They are the grab record, `REGRAB_CAP`,
 the download as one unit, the second check and "Restore after a bad upgrade". The second check runs
