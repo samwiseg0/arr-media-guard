@@ -131,10 +131,11 @@ def burn_run(path, index, duration, flags, timeout, queue=None):
     checks.lid_cli(): burnin.quick() with --quick, burnin.full() with --full. duration is burn_probe()'s. The run and
     its ffmpeg end after timeout seconds. A full check yields when an import waits in the queue of the store at queue.
     It takes no turn at the language model, so no hearing makes it yield. Raises RuntimeError with the reason when the
-    run gives no answer."""
+    run gives no answer. burnin.main() names the type of its error, and each caller names the type again, so the reason
+    drops a leading "RuntimeError: ". An error of another type keeps its name."""
     got = checks.lid_cli(path, index, {"format": {"duration": duration}}, (), timeout, False, yield_to=(None, queue), burn=flags)
     if "error" in got or "why" in got:
-        raise RuntimeError(got.get("error") or got["why"])
+        raise RuntimeError((got.get("error") or got["why"]).removeprefix("RuntimeError: "))
     return got
 
 
@@ -262,6 +263,7 @@ def stop_line(ctx, left):
     config.DEADLINE.stop()   # the checks are over, so the posts of the line run with no limit
     rec = ctx.rec
     rec["not_run"] = [s.__name__ for s in left]
+    rec.pop("import_checks", None)   # the import's checks did not run to the end, see start()
     if "outcome" not in rec:   # a conversion that failed or was skipped set one, so "repack" here is a conversion that ran
         wrote = (["repacked"] if "repack" in rec else []) + [c for c in [(rec.get("header_repair") or {}).get("code")] if c in config.REPAIRED]
         rec.update(outcome="stopped", result="not checked: the run was stopped", reasons=rec.get("reasons") or wrote)
@@ -349,7 +351,11 @@ def wrote(rec):
 
 
 def start(ctx):
-    """The record, the skip of a file that is not .mkv and does not convert, and the probe."""
+    """The record, the skip of a file that is not .mkv and does not convert, and the probe. A run in import mode marks
+    its record "import_checks" after the refusal of a changed file, so the audit knows a line that ran the import's
+    checks, see cli.audit(). A stop takes the mark off, see stop_line(), and so does a conversion that ends the run,
+    see conversion(). A flag backfill job has source backfill_job too, but it skips the audio and video checks, so its
+    line has no mark."""
     ctx.item = ctx.item or {"listed": ctx.runtime}
     ctx.rec = dict(id=uuid.uuid4().hex[:12], app=ctx.app, source=ctx.source, apply=ctx.apply, ids=ctx.ids or {}, label=ctx.label, path=ctx.path,
                    original=ctx.original, kids=ctx.kids, release=ctx.release)
@@ -364,6 +370,8 @@ def start(ctx):
     if ctx.planned and list(runner.file_key(ctx.st)) != list(ctx.planned):   # under the file lock, so the run edits only the file the dry run planned
         ctx.rec.update(outcome="plan_refused", result="refused, the file changed since the dry run")
         return True
+    if ctx.mode == "import":
+        ctx.rec["import_checks"] = True
     ctx.muted = runner.muted(ctx.path, ctx.st)   # a burn-in job turned off the English subtitles, see decision_fields()
     ctx.extra = []   # the reason codes faults() adds to the decision's, which decision_fields() keeps
 
@@ -436,7 +444,7 @@ def conversion(ctx):
         gone = {*(broken or ()), *([] if rec["repack"].get("tracks_kept_back") else rec["repack"].get("tracks_unmatched") or ())}
         sub_langs = lambda j: [(t.get("properties") or {}).get("language") for t in j.get("tracks") or [] if t.get("type") == "subtitles"]
         before = [(f"s{n}", lang) for n, lang in enumerate(sub_langs(j), 1) if f"s{n}" not in gone]
-        if ctx.mode == "convert":   # the language backfill decides the flags later, from its own cache
+        if ctx.mode == "convert":   # the run ends here, and the bare backfill of the new file queues the checks of an import
             rec["repack"]["rescan"] = "after the run"
             ctx.rec = dict(rec, outcome="repacked", result="repacked", reasons=["repacked"], **{"class": "repacked"})
             if ctx.unreadable:
@@ -470,6 +478,7 @@ def conversion(ctx):
         ctx.damaged, failed = {"kind": "damage", "fault": damage["fault"], "line": damage["line"], "refusal": damage.get("refusal"), "action": action}, None
     gone = ctx.damaged and (rec["regrab"] in ("regrabbed", "restored", "searched", "deleted") or not os.path.exists(path))
     if ctx.mkv or ctx.mode != "import" or gone:
+        rec.pop("import_checks", None)   # the run ends before the audio and video checks of an import, see start()
         problem = ctx.damaged or failed
         if problem:
             rec.update(findings=[problem], alert_kinds=[problem["kind"]])

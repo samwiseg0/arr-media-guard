@@ -4,6 +4,7 @@
 plan in the background queue with its plan row. The worker plans the file again in a dry run, and applies only when
 that plan equals the row and the file has the row's key. The apply compares again before each write, see
 gate.allow(). The flow tests fake the tools, see the env fixture."""
+import contextlib
 import copy
 import datetime
 import json
@@ -810,3 +811,48 @@ def test_a_blocked_remux_whose_fit_moved_in_the_apply_refuses(env, monkeypatch, 
     hook.background(hook.deep_name(env["path"]), [])
     rec = lines(env, "check_job")[-1]
     assert (rec["outcome"], list(rec["plan_diff"]), env["mkvpropedit"]) == ("plan_refused", ["subtitles"], []), rec
+
+
+@pytest.mark.parametrize("rerun, also", [("check", None), ("backfill job", None), ("flag backfill job", ""),
+                                         ("timeout", " and the command line check ran out of time")])
+def test_an_import_timeout_clears_on_a_later_run_of_the_import_checks(env, monkeypatch, tmp_path, rerun, also):
+    """An import ran out of time in its audio check. A later run that ran the import's checks to the end clears the
+    error in the nightly audit: --check --apply, and a backfill job, which runs as --check. A flag backfill job skips
+    the audio and video checks, so the error stays. So it does when the --check runs out of time too."""
+    listed(env, monkeypatch)
+    real, calls = hook.check_audio, []
+
+    def check_audio(path, j, edits, runtime=0):   # the import runs out of time, and so does the --check of "timeout"
+        calls.append(path)
+        if len(calls) == 1 or rerun == "timeout":
+            raise hook.arr_meta.OutOfTime("stopped after 300 seconds")
+        return real(path, j, edits, runtime)
+    monkeypatch.setattr(hook, "check_audio", check_audio)
+    hook.main([])
+    if rerun == "flag backfill job":
+        plans, _ = dry_run(tmp_path)
+        queue(plans)
+    elif rerun == "backfill job":
+        hook.main(["--backfill", "radarr", "--apply"])
+    else:
+        with contextlib.nullcontext() if rerun == "check" else pytest.raises(SystemExit, match="--check did not check every file"):
+            hook.main(["--check", env["path"], "--apply"])
+    for n in hook.deep_analysis_queued():   # the jobs a backfill queued, as the worker runs them
+        hook.run_job(n, [])
+    sources = [(r["source"], r["outcome"], r.get("import_checks")) for r in log_lines(env) if "schema" in r]
+    hook.main(["--audit", "radarr", "--since", "24h", "--post"])
+    got = [b["embeds"][0]["description"] for m, u, b in env["http"] if m == "POST" and "Open problems" in json.dumps(b)]
+    assert got == ([] if also is None else [f"**Film A (1979)**: the import check ran out of time{also}"]), (got, sources)
+
+
+def test_a_queued_check_refused_for_a_changed_file_has_no_mark_of_the_import_checks(env, monkeypatch, tmp_path):
+    """A --check --background job whose file changed since the dry run refuses before any check, see process.start().
+    Its line has no mark of the import's checks, so it clears no import error in the audit."""
+    check_listed(env, monkeypatch)
+    plans = tmp_path / "c.jsonl"
+    hook.main(["--check", env["path"], "--plan-out", str(plans)])
+    hook.main(["--check", env["path"], "--apply", "--plan-from", str(plans), "--background"])
+    in_the_apply(monkeypatch, lambda: open(env["path"], "ab").write(b"y"))
+    hook.background(hook.deep_name(env["path"]), [])
+    (rec,) = lines(env, "check_job")
+    assert (rec["outcome"], rec["result"], "import_checks" in rec) == ("plan_refused", "refused, the file changed since the dry run", False), rec

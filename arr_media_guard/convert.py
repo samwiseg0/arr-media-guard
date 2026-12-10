@@ -1378,7 +1378,7 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
             info["refusals"] = every
         seen = fault and config.mask(f"repack failed: {fault}")   # the refusal as logged_refusals() gives it, uncut
         if fault and force and seen != force:
-            info["not_forced"] = f"the last refusal in the decision log differs: {force.partition(': ')[2][:200]}"
+            info["not_forced"] = f"the last refusal in the decision log differs: {force.partition(': ')[2]}"
         if fault and seen != force:
             if damage := proof.audio_damage(out, j, streams, dur, refused, info["proof"]):   # invalid data, and the same audio stream refused
                 info["damage"] = damage

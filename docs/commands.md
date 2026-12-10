@@ -237,10 +237,11 @@ arr-media-guard --check "/data/movies/Film A (2000)/Film A (2000).mkv" --apply  
 - Each file runs as an import of its own, with an import's 300-second time limit and the file lock. It takes every file
   you name, also one that a backfill leaves out. It runs at the lowest CPU and disk priority, as a backfill does.
 - A dry run changes no file, posts nothing, asks Plex nothing and writes nothing to the app or to `status.json`.
-- For each file it prints the label and the whole result, then the plan and the alerts. The result of a converted file
-  starts with `repacked`. A `checked:` line gives the result of each check that ran. A `not checked:` line names each
-  check that an import runs and this run left out. A burned-in subtitle check with no models is one example. A full
-  decode of the audio that the time limit left out is another. The decision line keeps them in `not_checked`.
+- For each file it prints the label and the whole result, then the plan and the alerts. The result prints on one line,
+  also a tool's error with line breaks. The list of the files it did not check does the same. The result of a converted
+  file starts with `repacked`. A `checked:` line gives the result of each check that ran. A `not checked:` line names
+  each check that an import runs and this run left out. A burned-in subtitle check with no models is one example. A
+  full decode of the audio that the time limit left out is another. The decision line keeps them in `not_checked`.
 - It never re-grabs. A file that an import would re-grab gets its second check, and the alert title ends "would
   re-grab". For a kind that `REGRAB` leaves out, the title ends "re-grab is off", as on an import.
 - A dry run does not convert. It finds a damaged source only when ffprobe cannot read the file. An `.mkv` file that
@@ -382,6 +383,19 @@ With `CONVERT=true`, AMG also converts each such import. A file named `.mkv` tha
 every run, with no setting. `CONVERT_MAX_FILES`, `CONVERT_WORKERS` and `REPACK_MAX_GB` set the limits, see
 [the settings](../README.md#repairs-and-conversion).
 
+A `--convert` run ends after the app's import of each new file, its extras, the rescan and the Plex scan. With
+`--plex-later` it lists the folder for a later `--plex-flush`, see [Plex after an apply](#plex-after-an-apply). It runs
+none of the checks of an import on the new file, such as the default tracks, the audio and the subtitles. The bare
+backfill of the new files queues them, one job per file. An apply that converted files prints that command after its
+summary, with each new path.
+
+```
+to run the checks of an import on the converted file: arr-media-guard --backfill sonarr --apply --paths '/data/tv/Show A (2000)/Season 1/Show A (2000) - S01E01.mkv'
+```
+
+A path with a space or a character that the shell reads, such as `$` or `"`, prints in single quotes. So the command
+pastes into a shell as it is.
+
 ### Force a conversion
 
 Before AMG removes the source file, it checks the new file against it, stream by stream. It refuses a file it cannot
@@ -398,7 +412,8 @@ arr-media-guard --backfill radarr --convert --apply --force-convert "/data/movie
   lines of 14 days for this. Another reason, or no logged refusal, is not forced, and the run says why.
 - The check names every stream it refuses, in the log and in the alert. The force must cover each of them. A file
   whose log line names one refused stream, and that now refuses two, stays as it is.
-- Every other step runs as normal.
+- Every other step runs as in any `--convert` run. The run ends after the app's import and the rescan, and prints the
+  bare backfill that queues the checks of an import, see above.
 - The original stays in `.<NAME>-originals` for `KEEP_ORIGINALS_DAYS`, so one move puts it back.
 - The decision line names the refusals in `repack.forced`.
 - The option needs `--convert --apply` and `KEEP_ORIGINALS_DAYS` above 0.
@@ -422,8 +437,11 @@ imports, `--source backfill` only the backfills and the jobs they queued, and `-
 its jobs of `--background`. `--post` sends the list to
 Discord, titled "Open problems: 2 files", when a file has an open problem.
 
-The list has one line per file, with its problems in plain words. Each file counts once, by its latest import, check or
-backfill. An error counts until a later run of the same check ends otherwise. The list leaves out a file that is gone,
+The list has one line per file, with its problems in plain words. A file whose lines name no title gets its file name,
+as when an import failed before it read its item. Each file counts once, by its latest import, check or backfill. An
+error counts until a later run of the same check ends otherwise. The error of an import, `--check` or a backfill job
+also clears when a later import, `--check` or backfill job runs the import's checks to the end. A flag backfill job
+skips the audio and video checks, so it clears only the error of a backfill job. The list leaves out a file that is gone,
 and a failed conversion or file repair that already had its own alert. See "Audit" in [design.md](design.md#audit).
 `--since` also counts the files with each RFC 9559 fault kind, by the latest header check of each file in that time,
 scans and dry runs included. It prints the counts as `RFC 9559 faults: padding 2, version 1`, and the syslog line holds

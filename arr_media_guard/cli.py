@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 samwiseg0
 """The command line: main(), the backfill, --sub-time, --check, the audit and the scans."""
-import argparse, collections, concurrent.futures, contextlib, datetime, fcntl, json, os, re, signal, sqlite3, subprocess, sys, threading, time, types, uuid
+import argparse, collections, concurrent.futures, contextlib, datetime, fcntl, json, os, re, shlex, signal, sqlite3, subprocess, sys, threading, time, types, uuid
 
 from . import apps, checks, config, content, convert, decide, ff, gate, logs, plex, process, regrab, report, runner, store, subsync, subtitles, vault
 
@@ -381,7 +381,7 @@ def backfill_app(app, a, out):
     scans, rescans, settles, stop = {}, set(), {}, threading.Event()   # scans: folder -> plex_folder_job(), rescans and settles: per item, at the end
     if a.apply and a.convert:   # a stopped run left these
         convert.pending_recover(app, True)
-    converted = [0]   # a list, so backfill_files() reads the count as it grows
+    converted, made = [0], []   # a list, so backfill_files() reads the count as it grows. made: the new path of each conversion
     checks.langs()   # the language table, read once before any worker
     pool = types.SimpleNamespace(slots=threading.BoundedSemaphore(workers), imports=convert.Imports()) if a.apply and workers > 1 else None
     one = lambda w: backfill_file(app, w[0], w[1], a, bool(out), pool)
@@ -431,6 +431,8 @@ def backfill_app(app, a, out):
             rescans.discard(owner)
             rescan_item(app, owner, settles.pop(owner, None))
         converted[0] += a.apply and "repacked" in rec.get("reasons", [])
+        if a.convert and "repacked" in rec.get("reasons", []):
+            made.append(rec["path"])
         if converted[0] >= config.CFG.convert_max and not stop.is_set():
             print(f"stopped after {converted[0]} conversions, the cap of one run (CONVERT_MAX_FILES)", flush=True)
             stop.set()
@@ -452,6 +454,9 @@ def backfill_app(app, a, out):
     print("summary:", json.dumps(counts))
     if also:
         print("of the files in the summary:", json.dumps(also))
+    if made:   # a --convert run ends after the app's import and the rescan, and the bare backfill queues the checks of an import
+        print(f"to run the checks of an import on the converted file{'s' * (len(made) > 1)}: arr-media-guard --backfill", app, "--apply --paths",
+              *map(shlex.quote, made), flush=True)
     if a.sub_check:
         print(sub_summary(subs, library), flush=True)
 
@@ -846,7 +851,7 @@ def check(argv):
         rec = logs.decision(rec, time.time() - took)
         print(what + report.check_report(rec, report.tense_of(rec)), flush=True)
         if rec["outcome"] == "error":
-            failed.append(f'{rec["path"]}: {what}{rec["result"]}')
+            failed.append(f'{rec["path"]}: {what}{report.one_line(rec["result"])}')
     for app, f, info, out in work:
         job = check_job(f, info, out is not None)
         took, rec = backfill_file(app, f, info, a, bool(plans), job=job)
@@ -1211,6 +1216,7 @@ def lines_field(name, groups):
 
 
 RESULTS = ("hook", "check", "backfill", "backfill_job", "check_job")   # the runs that decide the flags. A deep analysis and a recheck keep them.
+IMPORT_RUNS = ("hook", "check", "check_job", "backfill_job")   # the sources whose checks an import makes too, see open_problem()
 
 
 def a_result(r):
@@ -1225,13 +1231,17 @@ def a_result(r):
 def open_problem(what, r, result, edited_at, latest):
     """Whether the nightly audit posts the problem what of the decision line r, see audit(). A file that is gone counts
     no more. An error counts while r is the latest line of its source for the file in latest, so a later line of that
-    check that ended otherwise clears it. Any other problem of the line counts only when the line is the file's latest
+    check that ended otherwise clears it. A line that ran the import's checks to the end is the latest line of each
+    source of IMPORT_RUNS, see audit(). Any other problem of the line counts only when the line is the file's latest
     result in result. A problem of the check after an edit counts unless a later result came after that edit. A failed
     conversion or a failed repair counts only when its alert did not go out, see process.conversion() and
     process.faults(). alert_result says "sent" or "already sent" for an alert that went out. A line without it, as of
     --convert or --sub-check, keeps the problem. A conversion that a stop cut is none, as the stop is the owner's own
-    act, see logs.stop_caused()."""
+    act, see logs.stop_caused(). An error line without a path, as at the age limit of a Webhook job whose body names no
+    file, counts by its label, see runner.body_names(). Its key is ("label", label), which no path key equals."""
     path = r.get("path")
+    if what == "error" and path is None and r.get("label"):
+        return latest[("label", r["label"]), r.get("source")] is r
     if not os.path.exists(path or "") or what == "convert" and (r.get("repack") or {}).get("stopped"):
         return False
     if what == "error":
@@ -1298,7 +1308,9 @@ def audit(argv):
                 rfc[r.get("path")] = {} if (r.get("header_repair") or {}).get("code") in config.REPAIRED else r["rfc"]
             if (a.source and r.get("source") not in (a.source, f"{a.source}_job")) or not (r.get("apply") or r.get("source") == "hook"):
                 continue   # from the hook or an apply only. Dry runs change nothing.
-            latest[r.get("path"), r.get("source")] = r
+            latest[r.get("path") or ("label", r.get("label")), r.get("source")] = r
+            if r.get("import_checks") and r["outcome"] != "error":   # it ran the import's checks to the end
+                latest.update(((r.get("path"), s), r) for s in IMPORT_RUNS)
             if a_result(r):
                 result[r.get("path")] = n, r
             if (r.get("header_repair") or {}).get("code") in ("header_repair_failed", "header_repair_skipped"):

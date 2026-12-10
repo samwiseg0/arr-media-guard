@@ -92,7 +92,7 @@ def to_syslog(line):
 # The fields of a decision line that the store keeps for the audit and for --force-convert, see store.decided()
 KEPT_KEYS = ("app", "source", "apply", "outcome", "result", "edit_result", "label", "path", "class", "container", "abstain", "undecided",
              "invariants", "recheck", "heard", "original", "kids", "release", "ids", "tmdb", "edits", "edit_rules", "before", "repack",
-             "header_repair", "alert_kinds", "alert_result", "deep", "rfc")
+             "header_repair", "alert_kinds", "alert_result", "deep", "rfc", "import_checks")
 
 
 def decision(rec, started):
@@ -393,14 +393,19 @@ def audit_problem(what, r):
 
 def audit_files(seen):
     """The files of the nightly audit's open problems, see cli.audit(). seen holds (the problem code, its decision line).
-    Returns one (label, its problems in plain words, the URL of its item or None) per file, by label. The URL comes from
-    the slug a decision line of the file holds, see page()."""
+    Returns one (label, its problems in plain words, the URL of its item or None) per file, by label. The label is the
+    first one that the file's lines in seen hold. A file whose lines hold none gives its file name, as the syslog line
+    does, see report.render(). An import that failed before it read its item has none. A line without a path counts
+    as the file of its label, keyed by ("label", label) as in cli.open_problem(). The URL comes from the slug a decision
+    line of the file holds, see page()."""
     files = {}
     for what, r in seen:
-        f = files.setdefault(r.get("path"), {"label": r.get("label") or "?", "url": None, "problems": []})
+        f = files.setdefault(r.get("path") or ("label", r.get("label")), {"label": None, "url": None, "problems": []})
+        f["label"] = f["label"] or r.get("label")
         f["url"] = f["url"] or page(r)
         f["problems"].append(audit_problem(what, r))
-    return sorted(((f["label"], report.and_list(dict.fromkeys(f["problems"])), f["url"]) for f in files.values()), key=lambda x: x[:2])
+    return sorted(((f["label"] or os.path.basename(p), report.and_list(dict.fromkeys(f["problems"])), f["url"]) for p, f in files.items()),
+                  key=lambda x: x[:2])
 
 
 def audit_embed(app, title, files, tmdb):

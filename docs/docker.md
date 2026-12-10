@@ -229,7 +229,9 @@ waits. The listener starts the worker when a job waits, and looks again every mi
   gets a line in the decision log. It also refuses Sonarr's **On Import Complete** event, which names no single file.
 - It puts an import in the background queue even when the app's API does not answer, or this container does not see the
   file yet. One warning line says so. The worker then tries again, after a minute at first and at most an hour apart,
-  for a day.
+  for a day. Before the checks of each job, the worker asks the app for the file and the item again. When the app does
+  not answer, the job goes back to the background queue in the same way. On a host install the job tries again at the
+  next import.
 - Each request has 10 seconds in all, and 32 run at once. So a slow or idle client never holds up an app. 64 more
   connections may wait. The listener closes each new one past those 96 at once.
 - A post to a wrong path or with a wrong password never reaches the decision log. The listener counts them, and prints

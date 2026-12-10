@@ -2422,6 +2422,30 @@ def test_the_cli_target_is_the_backfill_line():
     assert "| would remux subtitles: remove track 2 |" in h.render(rec, "cli", "done")
 
 
+def test_the_backfill_line_prints_each_forced_text_whole():
+    """A force covers every refusal of the proof, so its text joins them all and runs past 150 characters. The line
+    printed 150 and ended in a cut word."""
+    forced = ("stream video 0 (mpeg1video) holds 2742 packets in the new file, 2743 in the original; "
+              "stream audio 1 starts +0.000 s from the video in the new file, +0.067 s in the original")
+    name = "Sonarr reads a name as other episodes: " + "; ".join(f"Show A S01E{k:02} - Part {k}.mkv reads as S00E{k:02}" for k in range(1, 6))
+    rec = {"result": "repacked", "label": "Film A (1979)", "repack": {"forced": forced, "forced_name": name}}
+    assert h.render(rec, "cli") == f"repacked     Film A (1979) | forced, the proof refused: {forced} | name forced: {name}"
+    rec = {"result": "repack failed: x", "label": "Film A (1979)", "repack": {"not_forced": f"the last refusal in the decision log differs: {forced}"}}
+    assert h.render(rec, "cli") == f"repack failed: x Film A (1979) | not forced: the last refusal in the decision log differs: {forced}"
+    assert len(forced) > 150 and 150 < len(name) <= 300
+
+
+def test_the_backfill_line_prints_the_whole_result_when_no_alert_says_it():
+    """A skipped conversion, a dry run and a changed original post no alert, so their line is the only place that names
+    the reason. The line cut it at 60 characters. A line with an alert keeps the cut, as the alert says the result again."""
+    skip = "skipped, not matroska, the app refused: the record names another file: the container is MP4/QuickTime, renamed to .mkv"
+    assert h.render({"result": skip, "label": "Film A (1979)", "repack": {}}, "cli") == f"{skip} Film A (1979)"
+    refused = "repack failed: stream video 0 (h264) holds 1006 packets in the new file, 1000 in the original"
+    rec = {"result": refused, "label": "Film A (1979)", "repack": {}, "findings": [{"kind": "repack", "container": "MP4", "why": refused[15:]}]}
+    assert h.render(rec, "cli") == (f"{refused[:60]} Film A (1979) | ALERT repack: Couldn't convert the MP4 file to MKV, so the original was kept. "
+                                    "Stream video 0 (h264) holds 1006 packets in the new file, 1000 in the original.")
+
+
 @pytest.mark.parametrize("result, column", [
     ("would repair header: x", "would repair header: x"), ("header repaired", "header repaired"),
     ("header repair skipped, the file has another hard link: x", "header repair skipped, the file has another hard link: x"),

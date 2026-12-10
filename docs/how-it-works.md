@@ -82,6 +82,10 @@ the background queue later.
 In Docker, the listener puts an import in the background queue even when the app's API does not answer, or the file is
 not yet in view. The worker then tries again, after a minute at first and at most an hour apart, for a day.
 
+Before the checks of each job, the worker asks the app for the file and the item again. When the app does not answer,
+the job goes back to the background queue in the same way. A host has no listener, so there the job tries again at the
+next import.
+
 ## 3. The worker picks up the file
 
 One worker runs at a time. On a host the Custom Script starts it, so it runs inside the app's service, see

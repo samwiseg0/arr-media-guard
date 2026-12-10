@@ -924,7 +924,10 @@ root folder. A failed check exits 1, so the Test fails, as the listener's Test d
 warning only prints. On an import or an upgrade it puts one job into the queue of the state store, forks
 a worker if none runs, and exits 0.
 `worker.lock` keeps one worker. The worker runs the queue oldest first and checks it once more after
-it drops its lock, so no job is lost. A job older than a day is dropped.
+it drops its lock, so no job is lost. A job older than a day is dropped. A job whose app lookup failed
+goes back to the queue for a later try, see "No import is lost". Only an import starts a worker, and
+the worker exits once no job is due. So the job's next try waits for the next import, unless a worker
+still runs at its time.
 
 `HOOK_WORKERS` (2) sets how many import jobs run at a time. `BACKGROUND_WORKERS` (1) sets how many jobs of the
 background queue run at a time, see "Deep analysis". Set the two to about the cores the host can spare.
@@ -1067,7 +1070,7 @@ by the file's id. A 404 or another item drops the job as `file_gone`. When the f
 job asks the app by the file's id too. The run asks under the file lock before the checks, and a re-run after a re-plan
 asks again. A second import of one release can delete the job's file record and write its file to the same path. A 404
 or another item then drops the job as `file_gone` with no alert, and the note says the app replaced the file. The
-newer import's own job checks the new file. Another API error ends the job as an error. The `ManualImport` of a
+newer import's own job checks the new file. Another API error puts the job back in the queue. The `ManualImport` of a
 conversion gives the file a new id, and so does an undo that imports the original again. The queue keeps the new id
 when the app gives one, so a re-run asks the app for it. With `HOOK_WORKERS=1` and `BACKGROUND_WORKERS=1` a job holds
 the lock exclusive and never re-plans, so a replace during the checks still reads the copy. The worker then also runs a deep
@@ -1393,20 +1396,34 @@ without one.
 Schedule `arr-media-guard --audit <app> --since 24h --post` each night for each app, with a systemd
 timer or cron. Its post, "Open problems: 2 files · Radarr <INSTANCE>", lists only the files that still have a problem. A problem is
 a re-check that still plans an edit, an undecided or dropped plan, a broken invariant, a failed or skipped repair or
-conversion, a probe that failed, or an error. The audit posts nothing when no file has an open problem.
+conversion, a probe that failed, or an error. The audit posts nothing when no file has an open problem. Each line
+names the file by the first label that its open problems hold. A file whose problems hold no label gets its file name,
+as the syslog line does. An import that failed before it read its item has no label, and neither has the line of a job
+that a crash dropped. The line at the age limit of a Webhook job takes the label and the file path from the body. The
+body is untrusted. A title with a control character, or a year, season or episode number that is no int, gives no
+label. The label is cut to 256 characters. When the body names no file path, the audit counts that error by its label.
 
 An error counts while it is the latest line of its check for the file, by the line's source. A later line of the same
-check that ended otherwise clears it. A line of another check leaves it open, because each check runs its own steps.
-The post names the check as an alert does. A time limit reads "the backfill check ran out of time", and any other
-error gives its exception, cut to 100 characters.
+check that ended otherwise clears it. An import, `--check`, `--check --background` and a backfill job that runs as
+`--check` make the import's checks. Their lines hold `"import_checks": true`, unless a stop or the conversion ended the
+run before the audio and video checks. Such a line that ended otherwise also clears the error of an import, of
+`--check`, of `--check --background` and of a backfill job. A flag backfill job skips the audio and video checks, so its
+line has no mark. A line of another check leaves an error open, because each check runs its own steps. So an error of a
+queued deep analysis, burned-in subtitle check, whole-file check or recheck clears only on a later line of its own
+check. `--check` runs the deep analysis, the full burned-in subtitle check and the whole-file check at once. It runs
+each only when an import would queue it, see `cli.burn_later()`, `cli.whole_later()` and `cli.deep_later()`. Their
+lines keep source `check`, so a later line of `--check` or a marked line clears their error too. Each of those runs
+queues the same checks as an import does, or runs them at once as `--check` does. A new error then gets its own line.
+The post names the check as an alert does. A time limit reads "the backfill check ran out of
+time", and any other error gives its exception, cut to 100 characters.
 
 Each file counts once, by its latest result. A result is a decision line of an import, `--check`, a backfill or a job
 a backfill queued. These runs decide the flags and the container. The deep analysis and a recheck keep the flags. The
 burned-in subtitle check changes only the English subtitle flags. The whole-file check line has no class, so it is
 never a result. Their lines never hide an earlier problem. `--check` runs the burned-in subtitle check, the whole-file
-check and the deep analysis after its own checks, and their lines name `check` as the source. The audit tells them apart by
-the class of the burn-in line and by `"deep": true` on the deep analysis line. A problem of the check after an edit
-counts until a later result. The post leaves out these files and problems:
+check and the deep analysis after its own checks, each when an import would queue it. Their lines name `check` as the
+source. The audit tells them apart by the class of the burn-in line and by `"deep": true` on the deep analysis line. A
+problem of the check after an edit counts until a later result. The post leaves out these files and problems:
 
 - A file that is gone, as after a conversion to a new name. A file that an upgrade replaced at the same path has the
   import's new line as its latest result. The store drops the size and time of a decision line, so the audit cannot
@@ -1913,8 +1930,9 @@ forced, and the run reports it. A refusal of one stream lets the proof of the ot
 refusal, so a force covers each refused stream. Up to 2.22.0 the proof stopped at its first refusal, and a second
 refused stream converted unseen. The decision line keeps each refusal in `repack.refusals`, and the "Conversion to MKV
 failed" alert names each one in a sentence of its own. A line of an older version names one refusal, so a file that
-now refuses more streams is not forced. Every other step runs as normal: the remux, the swap, the app's
-import, the extras and the checks after them. The original is kept in `.<NAME>-originals` for `KEEP_ORIGINALS_DAYS`, as a
+now refuses more streams is not forced. Every other step runs as in any `--convert` run, which ends after the remux,
+the swap, the app's import, the extras and the rescan. The bare backfill of the new files queues the checks of an import,
+see "Plex and workers". The original is kept in `.<NAME>-originals` for `KEEP_ORIGINALS_DAYS`, as a
 header repair keeps it, so one move undoes the conversion. See "Kept originals" for the hard link and its copy fallback. The option needs `KEEP_ORIGINALS_DAYS`
 above 0. The decision line names the refusals in `repack.forced`. A listed path that is not in the run's work list is reported and skipped. The hook
 never forces a conversion.
@@ -1981,7 +1999,9 @@ links the extras to the new file. Radarr's API then reads each link back. Sonarr
 `--plex-flush <app>` later sends one scan per library location, which saves the idle waits of a long
 run. A conversion reads the file three times and writes it once, so the file server sets the pace.
 Keep `CONVERT_WORKERS` (1) low. `CONVERT_MAX_FILES` (200) stops a run after that many
-conversions. A `--convert` run decides no flags, and the language backfill does that later. Convert
+conversions. A `--convert` run ends after the app's import, the extras, the rescan and the Plex scan. It runs no
+check of an import on the new file, and decides no flags. An apply that converted files prints the bare backfill of
+the new paths after its summary, each path quoted for the shell. That backfill queues the checks of an import. Convert
 a library like a backfill, with a dry run, an audit and a canary first.
 
 ## Damaged source
@@ -4529,16 +4549,25 @@ old path. A refusal answers 4xx or 5xx, and the decision log gets a line with so
 app shows the answer in its Test and in its log.
 
 **No import is lost.** The listener queues a Download even when the app's API fails or this
-container does not see the file, and writes one warning line for it. The app sends a notice once,
-so a refusal would leave the import unchecked. When the API failed, the job holds the body, and
-the worker runs the same checks and lookups when it takes the job. While the API still fails, the
-job's row in the state store takes its next try and its new time in one change, so one row holds the job at every
-moment. It joins the queue at that time, so it never holds
-up the jobs behind it, and no worker runs for it before then. The first wait is a minute, and each
-next one doubles, up to an hour. At the one-day age limit the job is dropped with one error line
-that says the import was never checked. A 404 for the item means the app deleted it, so the job ends
-at once with one error line. A file the container does not see is looked up again by
-its id, as for a file the app moved, see `moved()`.
+container does not see the file, and writes one warning line for it. The app sends a notice once, so
+a refusal would leave the import unchecked. When the API failed, the job holds the body, and the
+worker runs the same checks and lookups when it takes the job. The worker asks the app again before
+the checks of every job, for a file the app moved, for the file under the lock and for the item. A
+failure of one of those lookups puts the job back the same way, so a short DNS or network outage
+loses no import. A failure inside the checks ends the job with its error line. While the API still
+fails, the job's row in the state store takes its next try and its new time in one change, so one
+row holds the job at every moment. It joins the queue at that time, so it never holds up the jobs
+behind it, and no worker runs for it before then. The first wait is a minute, and each next one
+doubles, up to an hour. The listener starts a worker within a minute of that time. A host install
+has no listener, so the job waits for the next import, see "How it runs". The first try past the
+one-day age limit drops the job with one error line. The line says that the import was never
+checked, and gives the time and the error of the job's last try. A job can wait in a backlog or for
+the next import, so the line never says how long the API failed. A Webhook job's line takes the item's label and
+the file path from the body, so the audit names the file, see "Audit". A 404 for the item in the body
+means the app deleted it, so a Webhook job ends at once with one error line. A 404 for the file at a
+lookup of the worker drops the job as `file_gone`. A 404 for the item there puts the job back, and
+the next try drops it as `file_gone` when the app deleted the file too. A file the container does
+not see is looked up again by its id, as for a file the app moved, see `moved()`.
 
 **Paths.** The image must see the media at the apps' paths, or a path map pairs the two. Each
 program has its own map, `SONARR_PATH_MAP`, `RADARR_PATH_MAP` or `PLEX_PATH_MAP`. An empty one

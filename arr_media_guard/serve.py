@@ -63,24 +63,24 @@ ROTATE = """{log} {faults} {{
 def download(app, body):
     """The job of a Webhook Download event, see runner.Event.from_webhook(). Raises Refused when the body fails a check.
     The job is queued even when the app's API fails or this container does not see the file, with one warning line, so
-    no import is lost. When the API failed, the job holds the body, and runner.run_job() asks the app again. A file this
-    container does not see marks the job unseen, and the worker looks for it again until JOB_MAX_AGE, see
-    runner.moved()."""
+    no import is lost. When the API failed, the job holds the body and the error, and runner.run_job() asks the app
+    again. A file this container does not see marks the job unseen, and the worker looks for it again until
+    JOB_MAX_AGE, see runner.moved()."""
     name = apps.ARR[app].name
     try:
         ev = runner.Event.from_webhook(app, body)
     except runner.Refused:
         raise
     except Exception as ex:
-        note(app, "warning", f"the {name} API did not answer: {type(ex).__name__}: {ex}. The job holds the ids of the body, and the worker "
-                             f"asks {name} again")
-        return dict(runner.Event.from_webhook(app, body, ask=False).job(), webhook=body)
+        why = config.mask(f"{type(ex).__name__}: {ex}")[:300]   # the error of the line at the age limit, as runner.retry() keeps it
+        note(app, "warning", f"the {name} API did not answer: {why}. The job holds the ids of the body, and the worker asks {name} again")
+        return dict(runner.Event.from_webhook(app, body, ask=False).job(), webhook=body, error=why)
     job = ev.job()
     if not os.path.isfile(ev.path):
         note(app, "warning", f"{name} lists file {ev.file_id} at {ev.path}, and this container does not see it there. The job is queued, and "
                              f"the worker looks for the file again. Mount the media at the app's paths, or {apps.map_fix(app)}")
         job["unseen"] = True
-    posted = apps.mapped(body[apps.ARR[app].body_file].get("path"), app)
+    posted = runner.body_path(app, body)
     if posted and posted != ev.path:   # the app may have renamed it since. The API wins.
         note(app, "warning", f"the body names {posted!r}, and {name} lists file {ev.file_id} at {ev.path}. The job takes the path of the API")
     return job

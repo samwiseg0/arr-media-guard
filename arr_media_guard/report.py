@@ -1470,34 +1470,43 @@ def sub_text(rec, t):
     return "; ".join(out) + (f" | {r}" if r else "")
 
 
+def one_line(text):
+    """text with each run of whitespace as one space, so a tool's error with a newline stays on its line, as the JSON
+    error of mkvmerge for a file deleted during the run does, see checks.mkvmerge()."""
+    return " ".join(text.split())
+
+
 def cli_line(rec, t, head=None):
     """The line of a backfill for one file: the result, the label, the plan, then what the run heard, repaired, checked,
-    forced and alerted. head takes the place of the result and the label, see check_report()."""
+    forced and alerted. The result prints on one line, see one_line(). A line with an alert cuts the result at 60
+    characters. head takes the place of the result and the label, see check_report()."""
     pos = {x["sel"]: x["pos"] for x in rec.get("before", [])}
     rp = rec.get("repack") or {}
     heard = ", ".join(f'{k} {v["lang"] or "no answer"}' for k, v in (rec.get("heard") or {}).items())
     hr = (rec.get("header_repair") or {}).get("result") or ""   # "header " leads only a result that does not name the header
-    return ((head or f'{rec["result"][:60]:<12} {rec.get("label")}') + (f" | {e}" if (e := edit_text(pos, rec.get("edits", []))) else "")
+    result = one_line(rec["result"])
+    result = result[:60] if rec.get("findings") else result   # a failed conversion's ALERT repeats it to 200 characters, see process.conversion()
+    return ((head or f'{result:<12} {rec.get("label")}') + (f" | {e}" if (e := edit_text(pos, rec.get("edits", []))) else "")
             + (" | heard " + heard if heard else "")
             + (" | " + ("" if "header" in hr.partition(":")[0] else "header ") + hr[:300] if hr else "")
             + (" | subtitles " + sub_text(rec, t) if rec.get("subcheck") or rec.get("flash") or rec.get("garbled") else "")
-            + (" | forced, the proof refused: " + rp["forced"][:150] if rp.get("forced") else "")
-            + (" | not forced: " + rp["not_forced"][:150] if rp.get("not_forced") else "")
-            + (" | name forced: " + rp["forced_name"][:150] if rp.get("forced_name") else "")
+            + (" | forced, the proof refused: " + rp["forced"] if rp.get("forced") else "")
+            + (" | not forced: " + rp["not_forced"] if rp.get("not_forced") else "")
+            + (" | name forced: " + rp["forced_name"] if rp.get("forced_name") else "")
             + (" | " + "; ".join(rec["notes"]) if rec.get("notes") else "")
             + (" | ALERT " + "; ".join(alert_line(f, t, track_langs(rec)) for f in rec["findings"]) if rec.get("findings") else ""))
 
 
 def check_report(rec, t):
-    """The report of --check on one file: the label and the whole result, then the rest of the line of a backfill, see
-    cli_line(). The result of a converted file starts with "repacked". Then a conversion and where the original is, the
+    """The report of --check on one file: the label and the whole result on one line, then the rest of the line of a
+    backfill, see cli_line(). The result of a converted file starts with "repacked". Then a conversion and where the original is, the
     checks that ran with a short result each, see check_ran(), and one line for each check the run left out, see
     cli.check()."""
     rp = rec.get("repack") or {}
     where = f' at {rp["new_path"]}' if rp.get("new_path") else ""
     kept = f', the original is kept at {rp["kept"]}' if rp.get("kept") else f', the original stays at {rp["old_path"]}' if rec.get("outside") and where else ""
     ran = check_ran(rec)
-    return cli_line(rec, t, f'{rec.get("label")}: {"repacked, " if rp.get("new_size") else ""}{rec["result"]}') \
+    return cli_line(rec, t, f'{rec.get("label")}: {"repacked, " if rp.get("new_size") else ""}{one_line(rec["result"])}') \
         + (f"\n  converted to Matroska{where}{kept}" if rp.get("new_size") else "") \
         + (f"\n  checked: {', '.join(ran)}" if ran else "") + "".join(f"\n  not checked: {x}" for x in rec.get("not_checked") or [])
 

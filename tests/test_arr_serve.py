@@ -847,7 +847,7 @@ def test_a_webhook_job_whose_api_never_answers_is_dropped_once_at_the_age_limit(
     monkeypatch.setattr(h, "process", lambda *a, **k: pytest.fail("the API never answered"))
     app["api"]["moviefile/31"] = urllib.error.URLError("refused")
     h.queue_job(arr_serve.download("radarr", radarr_body(app)))
-    waits = []
+    waits, tries = [], []
     for _ in range(40):   # a day takes about 30 tries
         if not h.store.read("SELECT due FROM jobs"):
             break
@@ -856,10 +856,116 @@ def test_a_webhook_job_whose_api_never_answers_is_dropped_once_at_the_age_limit(
         (name,) = h.queued()
         h.run_job(name, [])
         waits.append(log_lines()[-1].get("note", "").rpartition("runs in ")[2])
+        tries.append(clock[0])
     assert waits[:8] == [f"{w} seconds" for w in (60, 120, 240, 480, 960, 1920, 3600, 3600)] and waits[-1] == "" and len(waits) < 40
     (dropped,) = [r for r in log_lines() if r.get("outcome")]
-    assert dropped["result"] == ("error: the Radarr API did not answer for a day, so the import was never checked. The last try: URLError: "
-                                 "<urlopen error refused>") and dropped["job"] == name
+    assert dropped["result"] == f"error: the import was never checked. Its last try, at {tried_at(tries[-2])}, failed: URLError: <urlopen error refused>"
+    assert dropped["job"] == name
+
+
+def tried_at(t):
+    """The time of a try in the line at the age limit, see runner.too_old()."""
+    return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="minutes")
+
+
+def test_a_webhook_job_past_the_age_limit_at_its_first_try_names_the_try_of_the_listener(app, monkeypatch):
+    """A Webhook job waited a day behind other jobs, and no worker tried it. Its line names the error of the listener's
+    try, at the time of the job, see serve.download()."""
+    clock = [time.time()]
+    monkeypatch.setattr(h.time, "time", lambda: clock[0])
+    monkeypatch.setattr(h.time, "time_ns", lambda: int(clock[0] * 10**9))
+    app["api"]["moviefile/31"] = urllib.error.URLError("refused")
+    job = arr_serve.download("radarr", radarr_body(app))
+    h.queue_job(job)
+    clock[0] += h.JOB_MAX_AGE + 1
+    (name,) = h.queued()
+    h.run_job(name, [])
+    (line,) = [r for r in log_lines() if r.get("outcome")]
+    assert line["result"] == f"error: the import was never checked. Its last try, at {tried_at(job['time'])}, failed: URLError: <urlopen error refused>"
+
+
+@pytest.mark.parametrize("shape", ["download", "upgrade", "no-path"])
+@pytest.mark.parametrize("kind", ["radarr", "sonarr"])
+def test_the_age_limit_line_of_a_webhook_job_names_the_file_of_its_body(app, monkeypatch, capsys, kind, shape):
+    """The app's API is down at the listener and stays down a day. The line at the age limit takes the item's label and
+    the file's path from the body. The nightly audit lists it under the file, and a later run of the import's checks
+    on that file clears it. A body that names no file path gives the line by its label."""
+    monkeypatch.setattr(syslog, "syslog", lambda priority, line: None)
+    monkeypatch.setattr(h.os, "nice", lambda n: None)
+    monkeypatch.setattr(h.subprocess, "run", lambda argv, **k: None)
+    clock = [time.time()]
+    monkeypatch.setattr(h.time, "time", lambda: clock[0])
+    monkeypatch.setattr(h.time, "time_ns", lambda: int(clock[0] * 10**9))
+    film, path, label = kind == "radarr", app["film" if kind == "radarr" else "ep"], "Film A (1979)" if kind == "radarr" else "Show A S01E02"
+    key, f = ("moviefile/31", "movieFile") if film else ("episodefile/41", "episodeFile")
+    body = radarr_body(app, movie={"id": 7, "title": "Film A", "year": 1979}) if film else \
+        sonarr_body(app, episodes=[{"id": 902, "seasonNumber": 1, "episodeNumber": 2}])
+    if shape == "upgrade":
+        body.update(isUpgrade=True, deletedFiles=[{"path": os.path.join(os.path.dirname(path), "old.mkv"), "recycleBinPath": ""}])
+    elif shape == "no-path":
+        del body[f]["path"]
+    answer, app["api"][key] = app["api"][key], urllib.error.URLError("refused")
+    job = arr_serve.download(kind, body)
+    h.queue_job(job)
+    clock[0] += h.JOB_MAX_AGE + 1
+    h.run_job(h.queued()[0], [])
+    (line,) = [r for r in log_lines() if r.get("outcome")]
+    assert (line["label"], line.get("path")) == (label, None if shape == "no-path" else path)
+
+    def audit():
+        capsys.readouterr()
+        h.main(["--audit", kind, "--since", "48h"])
+        return [x for x in capsys.readouterr().out.split("\n") if x.startswith(label)]   # the lines of the open problems
+    shown = [f"{label}: the import check failed: the import was never checked. Its last try, at {tried_at(job['time'])}, failed: URLError: <urlopen er"]
+    assert audit() == shown   # the audit cuts the reason, see logs.audit_problem()
+    app["api"][key] = answer
+    monkeypatch.setattr(getattr(h, kind.capitalize()), "item", lambda self, owner, fid: (label, "English", 120, {"guids": []}, False, {}))
+    monkeypatch.setattr(h, "process", lambda ctx: {"app": ctx.app, "source": "hook", "path": ctx.path, "result": "no change", "outcome": "no_change",
+                                                     "import_checks": True})   # a clean run of the import checks, see process.process()
+    h.queue_job(arr_serve.download(kind, body))
+    h.run_job(h.queued()[0], [])
+    assert audit() == ([] if shape != "no-path" else shown)   # a line without a path counts by its label, see cli.open_problem()
+
+
+def test_the_names_of_a_webhook_body_keep_only_the_fields_that_read(app):
+    """The body is untrusted. A path that is not plain and a title that is no text stay out. Episodes without numbers
+    give no label."""
+    assert h.body_names("sonarr", sonarr_body(app)) == {"path": app["ep"]}
+    assert h.body_names("radarr", radarr_body(app, movie={"id": 7, "title": 5}, movieFile={"id": 31, "path": "Film A.mkv"})) == {}
+
+
+MANY = [{"id": i + 1, "seasonNumber": 1, "episodeNumber": 2 * i} for i in range(20000)]   # 20,000 episodes, none in a row
+
+
+@pytest.mark.parametrize("kind, item, label", [
+    ("radarr", {"title": "Film\nB", "year": 1979}, None),
+    ("radarr", {"title": "Film\x85A\x1b[2J\x00", "year": 1979}, None),
+    ("radarr", {"title": "Film A", "year": "1979\r\n\x1b[31m@here"}, None),
+    ("radarr", {"title": "Film A", "year": {"a": [1, 2]}}, None),
+    ("radarr", {"title": "Film A", "year": True}, None),
+    ("radarr", {"title": "Film A"}, None),
+    ("radarr", {"title": "Film **x** @everyone <@123>", "year": 1979}, "Film **x** @everyone <@123> (1979)"),
+    ("radarr", {"title": "T" * 500000, "year": 1979}, "T" * h.MAX_LABEL),
+    ("sonarr", [{"id": 1, "seasonNumber": True, "episodeNumber": 2}], None),
+    ("sonarr", [{"id": 1, "seasonNumber": 1, "episodeNumber": False}], None),
+    ("sonarr", [{"id": 1, "seasonNumber": 1}], None),
+    ("sonarr", None, None),
+    ("sonarr", [None], None),
+    ("radarr", {"title": "", "year": 1979}, None),
+    ("sonarr", [], "Show A"),
+    ("sonarr", [{"id": 1, "seasonNumber": 1, "episodeNumber": 2}], "Show A S01E02"),
+    ("sonarr", MANY, ("Show A S01" + "".join(f"E{e['episodeNumber']:02d}" for e in MANY))[:h.MAX_LABEL]),
+], ids=["title-newline", "title-c1-esc-nul", "year-text", "year-dict", "year-bool", "no-year", "markdown-mention", "title-500000",
+        "season-bool", "episode-bool", "no-episode-number", "no-episodes", "episode-not-object", "title-empty", "empty-episodes", "real", "episodes-20000"])
+def test_a_webhook_body_label_takes_only_plain_text_and_int_numbers(app, kind, item, label):
+    """A crafted body can put any JSON value in the title, the year and the episode numbers. A title with a control
+    character, or a year or number that is no int, gives no label, so the audit names the file by its file name. A
+    long label is cut to MAX_LABEL. Markdown and a mention stay text. The audit report escapes the markdown, see report.escaped(). The post blocks the
+    mention with allowed_mentions, see logs.post()."""
+    body = radarr_body(app, movie={"id": 7, **item}) if kind == "radarr" else sonarr_body(app, episodes=item)
+    assert h.body_names(kind, body) == {"path": app["film" if kind == "radarr" else "ep"], **({"label": label} if label else {})}
+    if "@" in (label or ""):
+        assert h.logs.audit_embed(kind, "Audit", [(label, "x", None)], "ok")["description"] == "**Film \\*\\*x\\*\\* @everyone <@123> (1979)**: x"
 
 
 @pytest.mark.parametrize("api_down", [False, True])
@@ -890,8 +996,9 @@ def test_an_import_this_container_does_not_see_waits_for_its_file_for_a_day(app,
     h.queue_job(job)
     look()
     assert h.job_of(h.store.read("SELECT name FROM jobs")[0][0])["unseen"] is True and seen == []
-    assert log_lines()[-1]["note"] == (f"Radarr lists file 31 at {app['film']}, and this container does not see it there. The job goes back "
-                                       "to the queue, and the next try runs in 60 seconds")
+    line = log_lines()[-1]
+    assert (line["app"], line["path"], line["note"]) == ("radarr", app["film"], f"Radarr lists file 31 at {app['film']}, and this container does "
+                                                         "not see it there. The job goes back to the queue, and the next try runs in 60 seconds")
     look()
     assert log_lines()[-1]["note"].endswith("the next try runs in 120 seconds") and seen == []
     os.rename(app["film"] + ".hidden", app["film"])   # the mount shows the file
@@ -908,6 +1015,183 @@ def test_an_import_this_container_does_not_see_waits_for_its_file_for_a_day(app,
     h.queue_job(dict(job, time=clock[0]))
     look()
     assert log_lines()[-1]["outcome"] == "file_gone" and h.store.read("SELECT name FROM jobs") == [] and seen == [app["film"]]
+
+
+def lookups(app, monkeypatch, fail, error=urllib.error.URLError("refused")):
+    """An import job of the film whose app lookup fail raises error until the test gives the answer back: "moved" asks
+    for a file the app moved since the import, "locked" asks for the file under the lock, and "item" asks for the movie.
+    Returns (a call that runs the job at its due time, the paths process() saw, the fake clock, a call that gives the
+    answer back)."""
+    clock = [time.time()]
+    monkeypatch.setattr(h.time, "time", lambda: clock[0])
+    monkeypatch.setattr(h.time, "time_ns", lambda: int(clock[0] * 10**9))
+    seen = []
+    monkeypatch.setattr(h, "process", lambda ctx: seen.append(ctx.path) or {"app": ctx.app, "path": ctx.path, "result": "no change"})
+
+    def item(self, owner, fid):   # the read of the real item(), which raises while the API fails
+        h.arr("radarr", f"movie/{owner}")
+        return "Film A (1979)", "English", 120, {"guids": []}, False, {}
+    monkeypatch.setattr(h.Radarr, "item", item)
+    key = "movie/7" if fail == "item" else "moviefile/31"
+    answer, app["api"][key] = app["api"][key], error
+    path = os.path.join(app["movies"], "Film A (1979) HDTV-720p.mkv") if fail == "moved" else app["film"]
+    h.queue_job({"app": "radarr", "event": "Download", "time": clock[0], "path": path, "owner": "7", "file_id": "31"})
+
+    def look():   # one try of the worker at the time it is due
+        ((due,),) = h.store.read("SELECT due FROM jobs")
+        clock[0] = max(clock[0], due / 10**9)
+        (name,) = h.queued()
+        h.run_job(name, [])
+    return look, seen, clock, lambda: app["api"].update({key: answer})
+
+
+@pytest.mark.parametrize("fail, error, why", [
+    ("moved", urllib.error.URLError("refused"), "URLError: <urlopen error refused>"),
+    ("locked", urllib.error.URLError("refused"), "URLError: <urlopen error refused>"),
+    ("item", urllib.error.URLError("refused"), "URLError: <urlopen error refused>"),
+    ("item", ValueError("Expecting value: line 1 column 1 (char 0)"), "ValueError: Expecting value: line 1 column 1 (char 0)")])   # a page of a proxy
+def test_an_import_whose_app_lookup_fails_waits_for_the_app_as_a_webhook_job_does(app, monkeypatch, fail, error, why):
+    """A lookup of the app before the checks fails, as when the app's host name does not resolve or a proxy answers
+    with its own page. The job goes back to the queue with one warning line, as a Webhook job does, and runs once the
+    app answers. It keeps its age."""
+    look, seen, clock, answer = lookups(app, monkeypatch, fail, error)
+    look()
+    ((name, raw),) = h.store.read("SELECT name, job FROM jobs")
+    assert seen == [] and [r for r in log_lines() if r.get("outcome")] == [] and json.loads(raw)["unanswered"] is True
+    assert log_lines()[-1]["note"] == f"the Radarr API did not answer: {why}. The job goes back to the queue, and the next try runs in 60 seconds"
+    look()
+    assert log_lines()[-1]["note"].endswith("the next try runs in 120 seconds") and seen == []
+    answer()
+    look()
+    assert seen == [app["film"]] and h.store.read("SELECT name FROM jobs") == [] and log_lines()[-1]["result"] == "no change"
+
+
+@pytest.mark.parametrize("fail", ["moved", "locked", "item"])
+def test_an_import_whose_app_never_answers_ends_once_at_the_age_limit(app, monkeypatch, fail):
+    """Each try waits twice as long as the one before, up to an hour, as for a Webhook job. The first try past a day
+    gives one error line, before the age check drops the job as stale, and the audit shows that line."""
+    look, seen, clock, _ = lookups(app, monkeypatch, fail)
+    tries = []
+    for _ in range(40):   # a day takes about 30 tries
+        if not h.store.read("SELECT due FROM jobs"):
+            break
+        look()
+        tries.append(clock[0])
+    (line,) = [r for r in log_lines() if r.get("outcome")]
+    assert line["result"] == f"error: the import was never checked. Its last try, at {tried_at(tries[-2])}, failed: URLError: <urlopen error refused>"
+    assert seen == [] and h.store.read("SELECT name FROM jobs") == [] and len([r for r in log_lines() if r.get("result") == "warning"]) < 40
+
+
+def test_a_job_whose_one_try_failed_after_a_backlog_names_that_try_at_the_age_limit(app, monkeypatch):
+    """The job waited 23 hours and 59 minutes behind other jobs, and its first lookup failed. Its next try, a minute
+    later, is past the day. Its line says that the import was never checked, and when and why that one try failed."""
+    look, seen, clock, _ = lookups(app, monkeypatch, "item")
+    clock[0] += h.JOB_MAX_AGE - 30
+    look()
+    failed = clock[0]
+    look()
+    (line,) = [r for r in log_lines() if r.get("outcome")]
+    assert line["result"] == f"error: the import was never checked. Its last try, at {tried_at(failed)}, failed: URLError: <urlopen error refused>"
+    assert len([r for r in log_lines() if r.get("result") == "warning"]) == 1 and seen == [] and h.store.read("SELECT name FROM jobs") == []
+
+
+@pytest.mark.parametrize("kind", ["lookup", "webhook", "unseen"])
+@pytest.mark.parametrize("fail", ["store", "log"])
+def test_an_error_at_the_put_back_of_a_job_ends_it_with_an_error_line(app, monkeypatch, kind, fail):
+    """A busy store refuses the change that puts the job back after a failed lookup, or after the app names a file
+    that this container does not see. The job ends with its error line, and the worker goes on with the next job, as
+    for a Webhook job. When the log refuses the warning line, the job already waits in the queue for its next try, so
+    it gets no error line."""
+    look, seen, clock, answer = lookups(app, monkeypatch, "item")
+    if kind == "webhook":
+        app["api"]["moviefile/31"] = urllib.error.URLError("refused")
+    elif kind == "unseen":
+        answer()
+        os.rename(app["film"], app["film"] + ".hidden")
+    if kind != "lookup":
+        h.drop_job(h.queued()[0])
+        h.queue_job(arr_serve.download("radarr", radarr_body(app)))
+    if fail == "store":
+        real = h.store.write
+        monkeypatch.setattr(h.store, "write", lambda sql, *a: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+                            if sql.startswith("UPDATE jobs SET name") else real(sql, *a))
+    else:
+        real = h.logs.log
+        monkeypatch.setattr(h.logs, "log", lambda rec: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+                            if rec.get("result") == "warning" else real(rec))
+    look()
+    lines = [r for r in log_lines() if r.get("outcome")] if os.path.exists(h.CFG.log) else []
+    if fail == "store":
+        (line,) = lines
+        assert (line["outcome"], line["result"]) == ("error", "error: OperationalError: database is locked") and "trace" in line
+    assert seen == [] and len(lines) == (fail == "store") and len(h.store.read("SELECT name FROM jobs")) == (fail == "log")
+
+
+def test_the_line_of_a_failed_lookup_masks_the_secrets(app, monkeypatch, settings):
+    """A failure text that holds a secret, as an error with the request's URL does, keeps the secret out of the log and
+    out of the job's row in the state store."""
+    key = "0123456789abcdef0123456789abcdef"
+    settings(radarr={"api_key": key})
+    look, *_ = lookups(app, monkeypatch, "locked", urllib.error.URLError(f"refused for /api/v3/moviefile/31?apikey={key}"))
+    look()
+    assert log_lines()[-1]["note"].startswith("the Radarr API did not answer: URLError: <urlopen error refused for /api/v3/moviefile/31?apikey="
+                                              "<RADARR_API_KEY>>. The job goes back") and key not in json.dumps(log_lines())
+    ((raw,),) = h.store.read("SELECT job FROM jobs")
+    assert json.loads(raw)["error"] == "URLError: <urlopen error refused for /api/v3/moviefile/31?apikey=<RADARR_API_KEY>>"
+
+
+def test_an_import_whose_item_the_app_deleted_drops_at_its_next_try(app, monkeypatch):
+    """A 404 of the movie at item() puts the job back, as every failure does. The app deletes the file record with the
+    movie, so the next try's lookup of the file gets a 404 and drops the job as file_gone, with no error line."""
+    look, seen, clock, _ = lookups(app, monkeypatch, "item")
+    app["api"]["movie/7"] = http_error(404)
+    look()
+    assert log_lines()[-1]["note"].startswith("the Radarr API did not answer: HTTPError: HTTP Error 404: error. The job goes back")
+    app["api"]["moviefile/31"] = http_error(404)
+    look()
+    (line,) = [r for r in log_lines() if r.get("outcome")]
+    assert (line["outcome"], line["note"]) == ("file_gone", "Radarr no longer has file 31. The app replaced the file at its path")
+    assert h.store.read("SELECT name FROM jobs") == [] and seen == []
+
+
+def test_a_failure_of_the_app_inside_the_checks_ends_the_job_at_once(app, monkeypatch):
+    """Only the lookups before process() wait for the app. A failure inside it keeps its error line."""
+    look, seen, clock, answer = lookups(app, monkeypatch, "item")
+    answer()
+    monkeypatch.setattr(h, "process", lambda ctx: h.arr("radarr", "qualityprofile"))
+    app["api"]["qualityprofile"] = urllib.error.URLError("refused")
+    look()
+    (line,) = [r for r in log_lines() if r.get("outcome")]
+    assert line["result"] == "error: URLError: <urlopen error refused>" and h.store.read("SELECT name FROM jobs") == []
+
+
+def test_an_unseen_file_whose_app_failed_once_ends_with_the_line_of_the_unseen_file(app, monkeypatch):
+    """The first try of a job whose file this container never saw found the app down, and the later tries found the
+    file unseen. The line at the age limit names the file, as the app answered after its first try."""
+    clock = [time.time()]
+    monkeypatch.setattr(h.time, "time", lambda: clock[0])
+    monkeypatch.setattr(h.time, "time_ns", lambda: int(clock[0] * 10**9))
+    monkeypatch.setattr(h, "process", lambda ctx: pytest.fail("the file was never seen"))
+    os.rename(app["film"], app["film"] + ".hidden")
+    job = arr_serve.download("radarr", radarr_body(app))
+    h.queue_job(job)
+    answer, app["api"]["moviefile/31"] = app["api"]["moviefile/31"], urllib.error.URLError("refused")
+    rows = lambda: [json.loads(j) for j, in h.store.read("SELECT job FROM jobs")]
+
+    def look():   # one try of the worker at the time it is due
+        ((due,),) = h.store.read("SELECT due FROM jobs")
+        clock[0] = max(clock[0], due / 10**9)
+        (name,) = h.queued()
+        h.run_job(name, [])
+    look()
+    assert [(j["unseen"], j["unanswered"]) for j in rows()] == [(True, True)]
+    app["api"]["moviefile/31"] = answer
+    look()
+    assert [("unanswered" in j, j["tries"]) for j in rows()] == [(False, 2)]
+    clock[0] = job["time"] + h.JOB_MAX_AGE + 1
+    look()
+    assert log_lines()[-1]["result"] == (f"error: Radarr lists file 31 at {app['film']}, and this container does not see it there. A day "
+                                         "passed, so the import was never checked") and rows() == []
 
 
 def test_a_stop_in_a_webhook_job_leaves_one_job_and_claims_the_kept_copies_at_most_once(app, monkeypatch, settings):

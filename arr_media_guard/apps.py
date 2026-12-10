@@ -529,7 +529,7 @@ def movie_item(m, kids_profiles_by_id=None):
                                          if d[:4].isdigit()]
     ctx = {"ids": {"tmdb": m.get("tmdbId"), "imdb": m.get("imdbId")}, "year": m.get("year"), "listed": m.get("runtime") or 0,
            "titles": titles(m) + [(None, y) for y in years if y], "slug": m.get("titleSlug")}
-    return (f'{m["title"]} ({m.get("year")})', (m.get("originalLanguage") or {}).get("name"), m.get("runtime") or 0,
+    return (movie_label(m), (m.get("originalLanguage") or {}).get("name"), m.get("runtime") or 0,
             {"guids": guids(m, ("tmdb", "imdb")), "title": m["title"], "show": False},
             decide.kids_title("radarr", m.get("genres"), profile, m.get("studio")), ctx)
 
@@ -538,7 +538,7 @@ def episode_item(s, eps, series_eps=None):
     """movie_item() for the episodes of one Sonarr file. ctx lists each episode's runtime, never their sum, because a
     segment show lists every segment at the whole slot. Its season is the first episode's, for the runtime check.
     series_eps, all episodes of the series, saves the title check one list call per file, see episode_title()."""
-    label = f'{s["title"]} S{eps[0]["seasonNumber"]:02d}{episode_numbers(eps)}' if eps else s["title"]
+    label = episode_label(s, eps)
     want = {"guids": guids(s, ("tvdb", "tmdb", "imdb")), "title": s["title"], "show": True}
     ctx = {"ids": {"tmdb": s.get("tmdbId"), "tvdb": s.get("tvdbId")}, "year": s.get("year"),
            "listed": [e.get("runtime") or 0 for e in eps], "season": eps[0].get("seasonNumber") if eps else None,
@@ -547,6 +547,16 @@ def episode_item(s, eps, series_eps=None):
            **({"episodes": series_eps} if series_eps else {})}
     return (label, (s.get("originalLanguage") or {}).get("name"), episode_runtime(eps), want, decide.kids_title("sonarr", s.get("genres")),
             ctx)
+
+
+def movie_label(m):
+    """The label of a Radarr movie, "Title (1979)"."""
+    return f'{m["title"]} ({m.get("year")})'
+
+
+def episode_label(s, eps):
+    """The label of the episodes eps of a Sonarr series s, "Show S01E04E05", or the series title when eps is empty."""
+    return f'{s["title"]} S{eps[0]["seasonNumber"]:02d}{episode_numbers(eps)}' if eps else s["title"]
 
 
 def episode_numbers(eps):

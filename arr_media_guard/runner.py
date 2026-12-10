@@ -299,8 +299,8 @@ def adopt():
 
 def queued():
     """Import job names, oldest first. The name starts with the enqueue time in nanoseconds. A job put back for a later
-    try waits until that time, see webhook_job(), so it never holds up the jobs behind it, and no worker runs for it
-    before then. The job files of queue_dir() join the queue first."""
+    try waits until that time, see retry(), so it never holds up the jobs behind it, and no worker runs for it before
+    then. The job files of queue_dir() join the queue first."""
     adopt()
     return [n for n, in store.read("SELECT name FROM jobs WHERE claimed = 0 AND due <= ? AND name NOT LIKE 'deep-analysis-%' ORDER BY name",
                                    time.time_ns())]
@@ -1396,6 +1396,7 @@ class Refused(Exception):
 
 CONTROL = str.maketrans({c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7f, 0xa0))})   # a control character, escaped for a log
 MAX_ID = 200   # characters a download id may hold
+MAX_LABEL = 256   # characters of a label from a Webhook body, the cut logs.embed() makes to a title, see body_names()
 ASK_AGAIN = 10   # seconds between two asks of an app that does not answer, see app_check()
 TEST_TIMEOUT = 10   # seconds each API call of app_check() waits, so a hung app fails the Test fast
 
@@ -1518,6 +1519,32 @@ class Event:
             mapped = not pairs or any(inside(source, local) or source == local for _, local in pairs)   # with a map, only its folders
             ev.nfo_title = process.release_nfo_title(source, ev.release) if plain(source) and mapped else None
         return ev
+
+
+def body_path(app, body):
+    """The path of the file that a Webhook Download body names, mapped like any app path. The checks never use it, see
+    Event.from_webhook()."""
+    return apps.mapped(body[apps.ARR[app].body_file].get("path"), app)
+
+
+def body_names(app, body):
+    """The label and the path of the file that a Webhook Download body names, for the line at the age limit of a job
+    whose app never answered, see run_job(). The audit names the file with them, see cli.open_problem(). The body is
+    untrusted, so a path must be plain. A title must be text with no control character, and a year, a season and an
+    episode number must be ints. A field that fails gives no label, and the audit then names the file by its file name.
+    An empty episode list gives the series title alone. The label is cut to MAX_LABEL characters."""
+    a, out = apps.ARR[app], {}
+    item, eps, path = body[a.kind], body.get("episodes"), body_path(app, body)
+    title, num = item.get("title"), lambda v: type(v) is int   # type(), because a JSON true is an int too
+    if plain(path):
+        out["path"] = path
+    if not (isinstance(title, str) and title and title == title.translate(CONTROL)):
+        return out
+    if a.film and num(item.get("year")):
+        out["label"] = apps.movie_label(item)[:MAX_LABEL]
+    elif not a.film and isinstance(eps, list) and all(isinstance(e, dict) and num(e.get("seasonNumber")) and num(e.get("episodeNumber")) for e in eps):
+        out["label"] = apps.episode_label(item, eps)[:MAX_LABEL]
+    return out
 
 
 def body_old_files(app, files, owner):
@@ -2239,7 +2266,7 @@ def moved(app, job):
     asked by the job's file id. Its answer must name the job's movie, or the job's series
     and the same episodes, and its path must sit under one of the app's root folders. A 404 means the app no longer has the file. That is an upgrade or a delete, and a new import
     has its own job. A job marked unseen whose file the app still lists raises Unseen. Any other error raises, and the
-    job's line says error."""
+    job goes back to the queue, see asked()."""
     a, name = apps.ARR[app], apps.ARR[app].name
     if not job.get("file_id"):
         return None, "the job has no file id to ask the app about", False
@@ -2265,12 +2292,12 @@ def moved(app, job):
     return f["path"], None, False
 
 
-RETRY_WAIT = 60   # seconds before the next try of a Webhook job whose API did not answer. It doubles each try, up to an hour.
+RETRY_WAIT = 60   # seconds before the next try of a job put back in the queue, see retry(). It doubles each try, up to an hour.
 
 
 class Unchecked(Exception):
-    """A Webhook job whose app's API did not answer before the job reached JOB_MAX_AGE, see webhook_job(), or whose file
-    this container did not see by then, see run_job(). Also a job of the hook whose instance is in doubt, see
+    """A job whose app's API did not answer before the job reached JOB_MAX_AGE, see too_old(), or whose file this
+    container did not see by then, see run_job(). Also a job of the hook whose instance is in doubt, see
     job_refused()."""
 
 
@@ -2278,38 +2305,70 @@ class Unseen(Exception):
     """The app lists the file of a job marked unseen at a path this container does not see, see moved()."""
 
 
-def retry(name, job, claimed, why):
-    """Put the job name, queued or claimed, back in the queue under a new name, with why as its error, for a later try,
-    see queued(). The first wait is RETRY_WAIT seconds, and each next one doubles, up to an hour. One change moves the
-    row, so no stop leaves the job twice. Returns the wait in seconds."""
+class Unanswered(Exception):
+    """A lookup of the app that run_job() makes before process() failed, see asked(). Its cause is the failure."""
+
+
+def asked(call, *args):
+    """call(*args), a lookup of the app that run_job() makes before process(). Every failure but Unseen raises
+    Unanswered, so the job goes back to the queue, see unanswered(). webhook_job() has the same rule."""
+    try:
+        return call(*args)
+    except Unseen:
+        raise
+    except Exception as ex:
+        raise Unanswered from ex
+
+
+def retry(name, job, claimed, why, note, **line):
+    """Put the job name, queued or claimed, back in the queue under a new name, with why as its error and the time of
+    this try, for a later try, see queued(). Then log one warning line. Its note gives note and the wait, and line
+    gives its other fields. The first wait is RETRY_WAIT seconds, and each next one doubles, up to an hour. One change
+    moves the row, so no stop leaves the job twice. A log error after the move gives no error line, because the job
+    still waits for its next try. A store error raises."""
     tries = job.get("tries", 0) + 1
     wait = min(RETRY_WAIT << (tries - 1), 3600)
     due = time.time_ns() + wait * 10**9
     store.write("UPDATE jobs SET name = ?, due = ?, claimed = 0, pid = NULL, settled = 0, job = ? WHERE name = ? AND claimed = ?",
-                f"{due}-{os.getpid()}.json", due, json.dumps(dict(job, tries=tries, error=why)), name, int(claimed))
-    return wait
+                f"{due}-{os.getpid()}.json", due, json.dumps(dict(job, tries=tries, error=why, tried=time.time())), name, int(claimed))
+    with contextlib.suppress(OSError):
+        logs.log(dict(source="hook", app=job["app"], job=name, **line, result="warning",
+                      note=f"{note}. The job goes back to the queue, and the next try runs in {wait} seconds"))
+
+
+def unanswered(name, job, claimed, ex):
+    """Put the job name, queued or claimed, back in the queue after its app's API failed with ex, and log one warning
+    line, see retry(). The job gets the mark "unanswered", so its next try past JOB_MAX_AGE raises Unchecked, see
+    too_old(), before the age check of run_job() drops it as job_stale, which the audit never shows."""
+    why = config.mask(f"{type(ex).__name__}: {ex}")[:300]
+    retry(name, dict(job, unanswered=True), claimed, why, f"the {apps.ARR[job['app']].name} API did not answer: {why}")
+
+
+def too_old(job):
+    """Raise Unchecked when the job is older than JOB_MAX_AGE, so its one decision line says that the import was never
+    checked, with the time and the error of its last try, see retry(). A Webhook job that no worker tried yet names the
+    try of the listener, at the job's time, see serve.download(). A job can wait in a backlog, and on a host install
+    until the next import, see docs/design.md, "How it runs". So the text names only the last try."""
+    if time.time() - job["time"] > config.JOB_MAX_AGE:
+        at = datetime.datetime.fromtimestamp(job.get("tried", job["time"])).astimezone().isoformat(timespec="minutes")
+        raise Unchecked(f"the import was never checked. Its last try, at {at}, failed: {job.get('error')}")
 
 
 def webhook_job(name, job, claimed=False):
     """The job name, queued or claimed, that the listener queued while the app's API failed, completed by the
     listener's checks and lookups, see Event.from_webhook(), and written back to its row. When the API still fails, the
-    job goes back to the queue for a later try, see retry(), and the answer is None. A job older than JOB_MAX_AGE
-    raises Unchecked, so its one decision line says the import was never checked. A file this container does not see
+    job goes back to the queue for a later try, see unanswered(), and the answer is None. A job older than JOB_MAX_AGE
+    raises Unchecked, see too_old(). A file this container does not see
     marks the job unseen, as serve.download() does. Refused passes up, as for an item the app no longer has. One
     row holds the job at every moment, and the row drops the body before the claim, so a stop never runs the job twice
     or claims the kept copies twice."""
-    app, name_ = job["app"], apps.ARR[job["app"]].name
-    if time.time() - job["time"] > config.JOB_MAX_AGE:
-        raise Unchecked(f"the {name_} API did not answer for a day, so the import was never checked. The last try: {job.get('error')}")
+    too_old(job)
     try:
-        done = dict(Event.from_webhook(app, job["webhook"]).job(), time=job["time"])
+        done = dict(Event.from_webhook(job["app"], job["webhook"]).job(), time=job["time"])
     except Refused:
         raise
     except Exception as ex:
-        why = config.mask(f"{type(ex).__name__}: {ex}")[:300]
-        wait = retry(name, job, claimed, why)
-        logs.log(dict(source="hook", app=app, job=name, result="warning",
-                      note=f"the {name_} API did not answer: {why}. The job goes back to the queue, and the next try runs in {wait} seconds"))
+        unanswered(name, job, claimed, ex)
         return None
     if not os.path.isfile(done["path"]):
         done["unseen"] = True
@@ -2321,7 +2380,8 @@ def webhook_job(name, job, claimed=False):
 def run_job(name, pending, shared=False, claimed=False):
     """Run one job of the queue, or a claimed one. Lock, process, log, queue a Plex lookup after an edit, then delete
     the job. A file that is gone is asked for by its file id, see moved(). A file at its path is asked for too, under
-    the lock before the checks, and the job drops as file_gone when the app no longer has it. shared is a job process
+    the lock before the checks, and the job drops as file_gone when the app no longer has it. A failure of those
+    lookups or of the item's puts the job back in the queue, as for a Webhook job, see asked(). shared is a job process
     of coordinate(): the checks hold the file lock shared, see process(). A job that raises Replan runs again here with
     the lock exclusive from the start, after a log line that says why."""
     if name.startswith("deep-analysis-"):   # a job process of coordinate() runs a job of the background queue too
@@ -2337,6 +2397,8 @@ def run_job(name, pending, shared=False, claimed=False):
             if not job:   # back in the queue for a later try
                 return None
             rec["path"] = path = job["path"]
+        elif job.get("unanswered"):   # an app lookup of its last try failed, see unanswered()
+            too_old(job)
         if why := job_refused(job):   # before any read of the app, which may be another instance's
             raise Unchecked(why)
         logs.status("policy", "failed" if decide.POLICY is None else "ok", config.POLICY_ERROR or "")
@@ -2346,13 +2408,12 @@ def run_job(name, pending, shared=False, claimed=False):
         old, gone = job.get("moved_from") or path, None
         if fid not in unit.get("deleted", []) and not (path and os.path.exists(path)):
             try:
-                new, gone, _ = moved(app, job)
+                new, gone, _ = asked(moved, app, job)
             except Unseen as ex:   # the mount may be missing or slow, so the job waits for the file as for the API
                 if time.time() - job["time"] > config.JOB_MAX_AGE:
                     raise Unchecked(f"{ex}. A day passed, so the import was never checked") from None
-                wait = retry(name, job, claimed, str(ex))
-                logs.log(dict(source="hook", app=app, job=name, path=path, result="warning",
-                              note=f"{ex}. The job goes back to the queue, and the next try runs in {wait} seconds"))
+                job.pop("unanswered", None)   # the app answered, so the line at the age limit names the file, see too_old()
+                retry(name, job, claimed, str(ex), str(ex), path=path)
                 return None
             if new:   # the app renamed or moved it meanwhile. The checks, Plex and a re-grab all use the new path.
                 logs.log(dict(source="hook", app=app, job=name, result="file_moved", old_path=path, path=new, ids={"file_id": fid}))
@@ -2383,14 +2444,14 @@ def run_job(name, pending, shared=False, claimed=False):
                     rec.update(outcome="deleted_with_download", fault=kind, result=f"skipped, deleted with its download for {report.FAULTS[kind][0]}")
                 elif not os.path.exists(path):
                     rec.update(outcome="file_gone", result="dropped, the file is gone", note="the file went while the job waited for the lock")
-                elif (listed := moved(app, dict(job, unseen=False)))[2]:   # the file is here, so moved() raises no Unseen
+                elif (listed := asked(moved, app, dict(job, unseen=False)))[2]:   # the file is here, so moved() raises no Unseen
                     # A second import of one release can delete the job's file record and write its file to the same path.
                     # The newer import's own job checks that file. Each run of the job asks at its start, the re-run after
                     # Replan too. A conversion stores the new file id it gets, see process.conversion().
                     rec.update(outcome="file_gone", result="dropped, the file is gone", note=f"{listed[1]}. The app replaced the file at its path")
                 else:
                     config.DEADLINE.start(config.BUDGET)
-                    label, original, runtime, want, kids, ctx = apps.ARR[app].item(int(job["owner"]), fid)
+                    label, original, runtime, want, kids, ctx = asked(apps.ARR[app].item, int(job["owner"]), fid)
                     ids = {"app_id": job.get("owner"), "file_id": job.get("file_id"), "episode_ids": job.get("episode_ids"), "guids": want["guids"],
                            "slug": ctx.get("slug")}   # the slug links the alerts to the item, see apps.App.page()
                     run = process.Ctx(
@@ -2407,10 +2468,18 @@ def run_job(name, pending, shared=False, claimed=False):
     except Replan as ex:
         again = ex.args[0] if ex.args else str(ex)
     except Unchecked as ex:
+        if job.get("webhook"):   # the age limit of a job whose app never answered, see webhook_job()
+            rec.update(body_names(job["app"], job["webhook"]))
         rec.update(outcome="error", result=f"error: {ex}"[:500])
     except (Exception, content.OutOfTime) as ex:   # the time limit, a timeout, a bad probe: record it and go on with the next job
         if isinstance(ex, subsync.Broken):   # only a run with AMG_INVARIANTS=1 raises one, and a test run must see it
             raise
+        if isinstance(ex, Unanswered):   # back in the queue for a later try
+            try:
+                unanswered(name, job, claimed, ex.__cause__)
+                return None
+            except Exception as err:   # a busy store ends the job with this error line, as in webhook_job()
+                ex = err
         rec.update(outcome="error", result=f"error: {type(ex).__name__}: {ex}"[:500])
         rec["trace"] = logs.trace(ex)
         if getattr(run, "rec", None):   # what the run wrote before the error, so the line names it and Plex reads the file again

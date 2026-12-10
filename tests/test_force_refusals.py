@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 samwiseg0
-"""--force-convert and a proof that refuses more than one stream (docs/design.md, "Conversion"). Made-up media: MP4
-films of the env fixture, and two 4-second Matroska clips whose video and audio both differ."""
+"""--force-convert and a proof that refuses more than one stream (docs/design.md, "Conversion"), and the command a
+--convert run prints for the checks of the files it converted. Made-up media: MP4 films of the env fixture, and two
+4-second Matroska clips whose video and audio both differ."""
+import copy
 import os
+import shlex
 
 import pytest
 
 import amg
-from test_arr_media_guard import REAL_PROVE, env, hook, log_lines, mp4_films, posted  # noqa: F401
+from test_arr_media_guard import NOT_MATROSKA, REAL_PROVE, REAL_RUN, env, hook, log_lines, mp4_films, posted, queued_paths  # noqa: F401
 
 VIDEO = "stream video 0 (h264) holds 1006 packets in the new file, 1000 in the original"
 AUDIO = "the packet data of stream audio 1 (aac) differ"
@@ -38,9 +41,10 @@ LONG = [f"stream audio {k} (aac) sits up to 0.{k}00 s behind the other streams i
     ((VIDEO,), (VIDEO,), True),                 # one refusal, as before
     (LONG, LONG, True),                         # the log keeps every refusal past the cut of the result
     (LONG, LONG[:2] + [AUDIO], False)])         # a refusal past that cut differs
-def test_a_force_converts_only_when_it_covers_every_refusal(env, monkeypatch, settings, tmp_path, logged, now, converts):
+def test_a_force_converts_only_when_it_covers_every_refusal(env, monkeypatch, settings, tmp_path, capsys, logged, now, converts):
     """Owner 2026-11-25: a force matched only the first refusal, so a second refused stream converted unseen. The
-    force now must name every refusal of the proof, in the decision log's words."""
+    force now must name every refusal of the proof, in the decision log's words. The line of the run prints the forced
+    text, or the logged text that differs, whole."""
     first, _ = mp4_films(env, monkeypatch, 2)
     settings(keep_days=7)
     monkeypatch.setattr(hook, "originals_root", lambda p: str(tmp_path / "kept"))
@@ -49,13 +53,16 @@ def test_a_force_converts_only_when_it_covers_every_refusal(env, monkeypatch, se
     rec = last(env)
     assert rec["outcome"] == "repack_failed" and rec["result"] == f"repack failed: {'; '.join(logged)}"[:500] and rec["repack"]["refusals"] == list(logged), rec
     refusing(env, monkeypatch, *now)
+    capsys.readouterr()
     hook.main(["--backfill", "radarr", "--convert", "--apply", "--force-convert", first])
-    rec = last(env)
+    rec, out = last(env), capsys.readouterr().out
     if converts:
         assert rec["outcome"] == "repacked" and rec["repack"]["forced"] == "; ".join(now) and not os.path.exists(first), rec
+        assert f" | forced, the proof refused: {'; '.join(now)}\n" in out, out
     else:
         assert rec["outcome"] == "repack_failed" and os.path.exists(first) and "forced" not in rec["repack"], rec
-        assert rec["repack"]["not_forced"] == f"the last refusal in the decision log differs: {'; '.join(logged)[:200]}", rec
+        assert rec["repack"]["not_forced"] == f"the last refusal in the decision log differs: {'; '.join(logged)}", rec
+        assert f" | not forced: {rec['repack']['not_forced']} | ALERT " in out, out
 
 
 def test_the_alert_of_a_refused_conversion_names_every_refused_stream(env, monkeypatch, settings):
@@ -141,3 +148,103 @@ def test_a_forced_run_the_app_did_not_take_keeps_every_refusal_for_the_next_forc
     hook.main(["--backfill", "radarr", "--convert", "--apply", "--force-convert", first])
     rec = last(env)
     assert rec["outcome"] == "repacked" and rec["repack"]["forced"] == "; ".join(LONG), rec
+
+
+HINT = "to run the checks of an import on the converted file"
+
+
+def refusing_only(env, monkeypatch, *bad):
+    """The proof refuses each original in bad with VIDEO, and passes every other one."""
+    def prove(src, tmp, subs, folder, captions=None, refusals=None, **kw):
+        if src not in bad:
+            return copy.deepcopy(env["proof"])
+        refusals.append(VIDEO)
+        return (0, VIDEO), []
+    monkeypatch.setattr(hook, "prove", prove)
+
+
+def rename(env, old, new):
+    """The copy old of mp4_films() takes the name new, on disk and in the fake Radarr."""
+    os.replace(old, new)
+    env["files"][new] = env["files"].pop(old)
+    for m in [*env["movies"]["movie"], *(v for k, v in env["movies"].items() if k.startswith("movie/"))]:
+        if (m.get("movieFile") or {}).get("path") == old:
+            m["movieFile"]["path"] = new
+
+
+def hint(out):
+    """The words of the printed command as sh reads them, or None when the run printed none."""
+    (line,) = [x for x in out.splitlines() if x.startswith(HINT)] or [None]
+    if line is None:
+        return None
+    assert out.splitlines()[-1] == line and "summary: " in out.splitlines()[-2], out   # after the summary, the last line
+    got = REAL_RUN(["sh", "-c", "printf '%s\\0' " + line.partition(": ")[2]], capture_output=True, text=True, check=True).stdout
+    words = got.split("\0")[:-1]
+    assert line.startswith(HINT + "s" * (len(words) > 6) + ": "), line   # "files" when the command names more than one path
+    return words
+
+
+@pytest.mark.parametrize("case", ["plain", "dry run", "every file refused"])
+def test_a_convert_apply_prints_the_bare_backfill_of_each_file_it_converted(env, monkeypatch, capsys, case):
+    """A --convert run ends after the app's import and the rescan. Its apply prints the bare backfill of the new files,
+    which queues the checks of an import. Each path pastes into a shell as one word, with its space, double quote and $
+    as they are. A file that refused is not named. A dry run and a run that converted no file print no command."""
+    first, cut, other = mp4_films(env, monkeypatch, 3)
+    odd = os.path.join(os.path.dirname(first), 'Film A (1979) "Cut" $HOME.mp4')
+    rename(env, cut, odd)
+    refusing_only(env, monkeypatch, other, *([first, odd] if case == "every file refused" else []))
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--convert", *([] if case == "dry run" else ["--apply"])])
+    out = capsys.readouterr().out
+    if case != "plain":
+        assert hint(out) is None and HINT not in out, out
+        return
+    recs = {r["path"]: r for r in log_lines(env) if r.get("outcome")}
+    assert recs[odd[:-4] + ".mkv"]["outcome"] == recs[first[:-4] + ".mkv"]["outcome"] == "repacked" and recs[other]["outcome"] == "repack_failed", recs
+    assert hint(out) == ["arr-media-guard", "--backfill", "radarr", "--apply", "--paths", first[:-4] + ".mkv", odd[:-4] + ".mkv"], out
+
+
+def test_the_command_names_a_forced_and_a_plain_conversion_of_one_run(env, monkeypatch, settings, tmp_path, capsys):
+    """--force-convert names two files. The proof refuses the first as the decision log holds it, so it is forced. It
+    passes the second, which has no logged refusal. The command names both new files."""
+    first, second = mp4_films(env, monkeypatch, 2)
+    settings(keep_days=7)
+    monkeypatch.setattr(hook, "originals_root", lambda p: str(tmp_path / "kept"))
+    refusing_only(env, monkeypatch, first)
+    hook.main(["--backfill", "radarr", "--convert", "--apply", "--ids", "7"])
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--convert", "--apply", "--force-convert", first, second])
+    out = capsys.readouterr().out
+    recs = {r["path"]: r for r in log_lines(env) if r.get("outcome")}
+    assert recs[first[:-4] + ".mkv"]["repack"]["forced"] == VIDEO and "forced" not in recs[second[:-4] + ".mkv"]["repack"], recs
+    assert hint(out) == ["arr-media-guard", "--backfill", "radarr", "--apply", "--paths", first[:-4] + ".mkv", second[:-4] + ".mkv"], out
+
+
+def test_the_printed_command_queues_one_backfill_job_per_converted_file(env, monkeypatch, capsys):
+    """The command after the summary, split as sh splits it, runs as it is. It queues one backfill job for each new file,
+    with the movie and the file record of the app's import."""
+    first, cut = mp4_films(env, monkeypatch, 2)
+    odd = os.path.join(os.path.dirname(first), "Film A (1979) it's $HOME.mp4")
+    rename(env, cut, odd)
+    refusing_only(env, monkeypatch)
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--convert", "--apply"])
+    (line,) = [x for x in capsys.readouterr().out.splitlines() if x.startswith(HINT)]
+    argv, new = shlex.split(line.partition(": ")[2]), [first[:-4] + ".mkv", odd[:-4] + ".mkv"]
+    assert argv == ["arr-media-guard", "--backfill", "radarr", "--apply", "--paths", *new], line
+    hook.main(argv[1:])
+    assert "radarr: 2 files queued" in capsys.readouterr().out and queued_paths() == dict.fromkeys(new, "radarr")
+    assert [(j["ids"]["app_id"], j["ids"]["file_id"]) for j in map(hook.job_of, map(hook.deep_name, new))] == [(7, 12), (8, 12)]
+
+
+def test_a_backfill_that_converts_an_mkv_and_checks_it_prints_no_command(env, monkeypatch, capsys):
+    """An .mkv that holds MP4 converts in every backfill. --sub-check goes on to the checks of the new file, so it prints
+    no command."""
+    env["probe"] = copy.deepcopy(NOT_MATROSKA["probe"])
+    env["movies"]["movie"] = [dict(env["movies"]["movie/7"], id=7, movieFile={"id": 11, "path": env["path"]})]
+    monkeypatch.setattr(hook.os, "nice", lambda n: None)
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--sub-check", "--apply"])
+    out = capsys.readouterr().out
+    assert "repacked" in [r for r in log_lines(env) if r.get("outcome")][-1]["reasons"], out
+    assert HINT not in out and 'of the files in the summary: {"repacked": 1}' in out, out

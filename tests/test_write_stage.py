@@ -1205,14 +1205,15 @@ def test_a_stop_after_a_re_grab_still_posts_its_change(env, monkeypatch, setting
 
 def test_a_stop_after_a_flag_edit_still_posts_its_change(env, monkeypatch, settings):
     """Reviewer 2026-10-20 (P6): with NOTIFICATION_POSTS all, SIGTERM during mkvpropedit lets the edit end. The change post
-    of the edit never went out, and the next run finds nothing left to change. The change now posts."""
+    of the edit never went out, and the next run finds nothing left to change. The change now posts. The line has no
+    mark of the import's checks, as the checks after the edit did not run, see process.stop_line()."""
     settings(notification_posts=hook.post_names("all"))
     run = hook.subprocess.run
     monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: [argv[0] == "mkvpropedit" and term(), run(argv, **kw)][1])
     job_run()
     rec = decided(env)
     assert (rec["outcome"], rec["not_run"][0], rec["change_result"], len(titles(env))) == ("edited", "after_edit", ["sent"], 1), rec
-    assert titles(env)[0].endswith(" changed"), titles(env)
+    assert titles(env)[0].endswith(" changed") and "import_checks" not in rec, titles(env)
 
 
 def test_a_stopped_conversion_is_no_open_problem_of_the_nightly_audit(env, monkeypatch, tmp_path, capsys):

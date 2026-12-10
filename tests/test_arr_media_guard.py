@@ -39,6 +39,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -736,12 +737,34 @@ def test_a_header_far_off_the_stored_end_alerts(env, monkeypatch):
 
 
 def test_errors_are_logged_and_never_raised(env, monkeypatch):
+    """An app that is down at the lookup of the item puts the job back with one warning line, see runner.unanswered()."""
     def boom(*a):
         raise ConnectionError("Radarr is down")
     monkeypatch.setattr(hook, "arr", boom)
     hook.main([])
     (rec,) = log_lines(env)
-    assert rec["result"] == "error: ConnectionError: Radarr is down" and queue(env) == []
+    assert (rec["result"], rec["note"].split(". ")[0]) == ("warning", "the Radarr API did not answer: ConnectionError: Radarr is down")
+    assert queue(env) == [] and len(hook.store.read("SELECT name FROM jobs")) == 1
+
+
+def test_a_host_install_tries_a_job_whose_app_failed_again_at_the_next_import(env, monkeypatch):
+    """A host install has no listener, so only an import starts a worker, and the worker exits once no job is due. A
+    job whose app lookup failed waits for the next import. That import comes two days later, and its worker ends the
+    old job with one line that says the import was never checked, and when and why its one try failed. Then the new
+    job runs."""
+    monkeypatch.setattr(hook.time, "time_ns", lambda: int(env["clock"][0] * 10**9))
+    answer, env["movies"]["movie/7"] = env["movies"]["movie/7"], urllib.error.URLError("refused")
+    hook.main([])
+    failed = env["clock"][0]
+    ((raw,),) = hook.store.read("SELECT job FROM jobs")
+    assert json.loads(raw)["unanswered"] is True and hook.queued() == [] and [r for r in log_lines(env) if r.get("outcome")] == []
+    env["movies"]["movie/7"] = answer
+    env["clock"][0] += 2 * 86400
+    hook.main([])   # the next Download event, here of the same file
+    at = datetime.datetime.fromtimestamp(failed).astimezone().isoformat(timespec="minutes")
+    old, new = [r for r in log_lines(env) if r.get("outcome")]
+    assert old["result"] == f"error: the import was never checked. Its last try, at {at}, failed: URLError: <urlopen error refused>"
+    assert new["outcome"] != "error" and new["job"] != old["job"] and hook.store.read("SELECT name FROM jobs") == []
 
 
 def test_non_mkv_is_skipped(env, monkeypatch, settings, tmp_path):
@@ -811,6 +834,43 @@ def test_reprobe_failure_keeps_the_undo_record(env, monkeypatch):
     editing, final = log_lines(env)
     assert editing["result"] == "editing" and editing["undo"][:2] == ["mkvpropedit", env["path"]]
     assert final["result"].startswith("error: RuntimeError")
+
+
+def test_a_backfill_line_whose_error_holds_line_breaks_stays_one_line(env, monkeypatch, capsys, tmp_path):
+    """mkvmerge -J of a file that went away answers with JSON over several lines, and the error holds that JSON. The line
+    of the backfill prints each run of whitespace as one space, so the error and the label stay on one line."""
+    monkeypatch.setattr(hook.os, "nice", lambda n: None)
+    env["movies"]["movie"] = [dict(env["movies"]["movie/7"], id=7, movieFile={"id": 11, "path": env["path"]})]
+    text = 'mkvmerge exited 2: {\n  "errors": [\n    "The file could not be opened for reading: open file error.\\n"\n  ],\r\n  "warnings": []\n}'
+    real, calls = hook.mkvmerge, []
+
+    def gone(p, *a, **k):   # the backfill reads the file first, then the file goes before the check reads it
+        calls.append(p)
+        if len(calls) > 1:
+            raise RuntimeError(text)
+        return real(p, *a, **k)
+    monkeypatch.setattr(hook, "mkvmerge", gone)
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--plan-out", str(tmp_path / "plan.jsonl")])
+    out = capsys.readouterr().out.splitlines()
+    assert [r["result"] for r in log_lines(env) if r.get("outcome")] == [f"error: RuntimeError: {text}"]
+    assert out[1:] == ['error: RuntimeError: mkvmerge exited 2: { "errors": [ "The file could not be opened for reading: open file error.\\n" ], '
+                       '"warnings": [] } Film A (1979)', 'summary: {"error": 1}'], out
+
+
+def test_a_check_report_whose_error_holds_line_breaks_stays_one_line(env, monkeypatch, capsys):
+    """The JSON error of mkvmerge -J for a file that went away, as in the backfill test above. The head of the --check
+    report and the list of the files it did not check print it on one line each, see report.one_line()."""
+    check_listed(env, monkeypatch)
+    text = 'mkvmerge exited 2: {\n  "errors": [\n    "The file could not be opened for reading: open file error.\\n"\n  ],\r\n  "warnings": []\n}'
+    flat = 'error: RuntimeError: mkvmerge exited 2: { "errors": [ "The file could not be opened for reading: open file error.\\n" ], "warnings": [] }'
+    monkeypatch.setattr(hook, "mkvmerge", lambda p, *a, **k: (_ for _ in ()).throw(RuntimeError(text)))
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as ex:
+        hook.main(["--check", env["path"]])
+    assert [r["result"] for r in log_lines(env) if r.get("outcome")] == [f"error: RuntimeError: {text}"]
+    assert capsys.readouterr().out.splitlines()[0] == f"Film A (1979): {flat}"
+    assert str(ex.value) == f"--check did not check every file:\n  {env['path']}: {flat}"
 
 
 def test_the_time_limit_is_off_during_mkvpropedit_and_starts_after_the_lock(env):
@@ -6492,8 +6552,11 @@ def test_a_moved_file_is_dropped_only_when_the_app_no_longer_has_it_for_this_ite
     moved_film(env, monkeypatch, answer)
     hook.main([])
     (rec,) = log_lines(env)
-    assert note in rec["note"] if note else rec["result"] == "error: HTTPError: HTTP Error 500: x"
-    assert rec["outcome"] == ("file_gone" if note else "error") and env["mkvpropedit"] == [] and queue(env) == []
+    if note:
+        assert note in rec["note"] and rec["outcome"] == "file_gone"
+    else:   # another API error puts the job back for a later try, see runner.unanswered()
+        assert rec["note"].startswith("the Radarr API did not answer: HTTPError: HTTP Error 500: x. The job goes back") and "outcome" not in rec
+    assert env["mkvpropedit"] == [] and queue(env) == [] and len(hook.store.read("SELECT name FROM jobs")) == (not note)
 
 
 @pytest.mark.parametrize("eps, outcome", [([31, 32], "edited"), ([31], "file_gone")])
@@ -6523,11 +6586,11 @@ def test_a_moved_broken_file_is_regrabbed_by_its_new_path(env, monkeypatch):
 
 
 @pytest.mark.parametrize("app, answer, outcome", [("radarr", 404, "file_gone"), ("sonarr", 404, "file_gone"), ("sonarr", [], "file_gone"),
-                                                  ("radarr", 500, "error"), ("sonarr", 500, "error")])
+                                                  ("radarr", 500, None), ("sonarr", 500, None)])
 def test_a_job_whose_file_record_the_app_deleted_drops_before_the_checks(env, monkeypatch, app, answer, outcome):
     """A second import of the same release deleted the job's file record and wrote its file to the same path. The path
     exists, so only the app can tell. The job asks it by the file id under the lock. It drops before the checks on a
-    404, or when no episode holds the file. Another API error drops nothing and ends as an error."""
+    404, or when no episode holds the file. Another API error puts the job back for a later try, see runner.unanswered()."""
     fid = "moviefile/11"
     if app == "sonarr":
         as_sonarr(monkeypatch, env, {"title": "Show", "originalLanguage": {"name": "English"}}, [{"id": 31, "seasonNumber": 1, "episodeNumber": 2}])
@@ -6549,8 +6612,10 @@ def test_a_job_whose_file_record_the_app_deleted_drops_before_the_checks(env, mo
     assert held == [True]
     num = {"radarr": 11, "sonarr": 9}[app]
     gone = "Sonarr file 9 holds episodes [] now" if answer == [] else f"{app.capitalize()} no longer has file {num}" if answer == 404 else None
-    assert rec["outcome"] == outcome and posted(env) == [] and env["writes"] == [] and queue(env) == [], rec
-    assert rec["note"] == f"{gone}. The app replaced the file at its path" if gone else rec["result"] == "error: HTTPError: HTTP Error 500: x"
+    assert rec.get("outcome") == outcome and posted(env) == [] and env["writes"] == [] and queue(env) == [], rec
+    assert rec["note"] == (f"{gone}. The app replaced the file at its path" if gone else
+                           f"the {app.capitalize()} API did not answer: HTTPError: HTTP Error 500: x. The job goes back to the queue, and the next try runs in 60 seconds")
+    assert len(hook.store.read("SELECT name FROM jobs")) == (not gone)
 
 
 @pytest.mark.parametrize("before", [False, True])
@@ -10339,6 +10404,9 @@ def mp4_import(env, monkeypatch, sidecars=(".en.srt", ".en.forced.srt")):
         if p == "command" and body["name"] == "ManualImport" and env.get("app_takes", True):
             f = body["files"][0]
             env["movies"][f'movie/{f["movieId"]}']["movieFile"] = {"id": 13 if f["path"].endswith(".mp4") else 12, "path": f["path"]}
+            for m in env["movies"].get("movie", []):   # the movie list names the imported file too, as movie/<id> does
+                if m.get("id") == f["movieId"]:
+                    m["movieFile"] = dict(env["movies"][f'movie/{f["movieId"]}']["movieFile"], movieId=m["id"])
             if f["movieId"] == 7:   # Film A's record 11 goes, as once a rescan dropped it, see relink()
                 env["movies"]["moviefile/11"] = http_error(404)
         if p == "moviefile/bulk":
@@ -11204,7 +11272,8 @@ def test_a_listed_file_skips_the_sonarr_name_check(env, monkeypatch, settings, t
     names the parse result in forced_name, the original stays in KEEP_DIR, and the audit says "name forced". An unlisted
     file still skips the conversion. The proof still runs: a listed file it refuses keeps its original, unless the
     decision log holds that refusal, as for any force. An extra keeps the check, because a rescan links it by its name:
-    a listed file with a clean extra converts, and one whose extra maps to other episodes refuses and names the extra."""
+    a listed file with a clean extra converts, and one whose extra maps to other episodes refuses and names the extra.
+    A run that converted the file prints the bare backfill of the new file on this instance."""
     def link(eps, ids, fid):
         for e in eps:
             if e["id"] in ids: e["episodeFileId"] = fid
@@ -11250,6 +11319,8 @@ def test_a_listed_file_skips_the_sonarr_name_check(env, monkeypatch, settings, t
     assert rec["repack"]["forced_name"].startswith("Sonarr reads a name as other episodes")
     assert os.path.basename(mkv) in rec["repack"]["forced_name"] and os.path.basename(extra) not in rec["repack"]["forced_name"]
     assert os.path.exists(extra) == (case == "listed, clean extra")   # the extra goes back beside the new file
+    assert capsys.readouterr().out.splitlines()[-1] == ("to run the checks of an import on the converted file: arr-media-guard --backfill sonarr "
+                                                         f"--apply --paths {shlex.quote(rec['path'])}")
 
 
 def test_a_sonarr_import_that_links_one_episode_of_two_is_undone(env, monkeypatch):
@@ -12259,9 +12330,10 @@ def datetime_now():
 def keep_lines(lines):
     """Keep the decision lines in the store as logs.decision() keeps them, in order, and make the file of each."""
     for r in lines:
-        os.makedirs(os.path.dirname(r["path"]), exist_ok=True)
-        open(r["path"], "a").close()
-        hook.store.decided(datetime.datetime.fromisoformat(r["time"]).timestamp(), r["app"], r["path"],
+        if r.get("path"):   # a line without a path names no file
+            os.makedirs(os.path.dirname(r["path"]), exist_ok=True)
+            open(r["path"], "a").close()
+        hook.store.decided(datetime.datetime.fromisoformat(r["time"]).timestamp(), r["app"], r.get("path"),
                            json.dumps({k: r[k] for k in hook.KEPT_KEYS if k in r}))
 
 
@@ -12385,14 +12457,50 @@ def error_line(label, source="backfill_job", result="error: OutOfTime: stopped a
     return dict(keep, source=source, outcome="error", result=result, **kw)
 
 
-@pytest.mark.parametrize("later, posts", [(None, True), ("backfill_job", False), ("deep_analysis", True), ("hook", True)])
-def test_an_error_counts_until_a_later_line_of_its_check(env, later, posts):
+@pytest.mark.parametrize("error, later, marked, posts", [
+    ("backfill_job", None, False, True), ("backfill_job", "backfill_job", False, False), ("backfill_job", "deep_analysis", False, True),
+    ("backfill_job", "hook", True, False),   # an import makes the checks of a backfill job
+    ("hook", "check", True, False), ("hook", "backfill_job", True, False),   # --check, and a backfill job that runs as --check
+    ("hook", "backfill_job", False, True),   # a flag backfill job skips the audio and video checks of the import
+    ("check", "hook", True, False), ("check_job", "check", True, False),
+    ("deep_analysis", "hook", True, True), ("recheck", "check", True, True)])   # an import makes none of their checks
+def test_an_error_counts_until_a_later_line_of_its_check(env, error, later, marked, posts):
     """Tester 2026-10-16: a job a backfill queued ran out of time, and the nightly audit did not count it. An error is
     an open problem while it is the latest line of its check for the file. A later run of that check that ended
-    otherwise clears it. A line of another check leaves it open."""
-    lines = [error_line("Show K")] + ([dict(audit_line("Show K", 1, []), source=later, outcome="no_change", result="no change")] if later else [])
+    otherwise clears it. So does a later line that ran the import's checks to the end, "import_checks", for the error
+    of an import, --check, --check --background or a backfill job, see cli.IMPORT_RUNS. Any other line leaves it open."""
+    mark = {"import_checks": True} if marked else {}
+    lines = [error_line("Show K", source=error)]
+    lines += [dict(audit_line("Show K", 1, []), source=later, outcome="no_change", result="no change", **mark)] if later else []
     got = post_audit(env, lines)
-    assert [p["embeds"][0]["description"] for p in got] == ["**Show K S01E01**: the backfill check ran out of time"] * posts
+    check = hook.CHECKS[error].lower()
+    assert [p["embeds"][0]["description"] for p in got] == [f"**Show K S01E01**: the {check} ran out of time"] * posts
+
+
+def test_a_later_error_with_the_mark_of_the_import_checks_leaves_an_import_error(env):
+    """A later line with the mark of the import's checks clears an import error only when it ended otherwise. A run
+    that failed after its start leaves the error, and its own error counts too. logs.decision() makes such a line an
+    error when a time read was refused."""
+    (post,) = post_audit(env, [error_line("Show K", source="hook"), error_line("Show K", source="check", import_checks=True)])
+    assert post["embeds"][0]["description"] == "**Show K S01E01**: the import check ran out of time and the command line check ran out of time"
+
+
+def test_a_check_that_ends_at_a_failed_conversion_leaves_an_import_error(env, monkeypatch):
+    """An .mkv that holds MP4 fails its conversion in a --check --apply, so the run ends before the audio and video
+    checks of an import. Its line has no mark of the import's checks, see process.conversion(). The import's timeout
+    stays in the audit, and the failed conversion counts no more, as its alert went out."""
+    mp4_named_mkv(env)
+    env["repack_rc"], env["repack_out"] = 2, "Error: the file could not be read"
+    keep_lines([dict(time=datetime_now(), app="radarr", source="hook", outcome="error", result="error: OutOfTime: stopped after 300 seconds",
+                     label="Film A (1979)", path=env["path"])])
+    check_listed(env, monkeypatch)
+    hook.main(["--check", env["path"], "--apply"])
+    rec = [r for r in log_lines(env) if "schema" in r][-1]
+    assert (rec["outcome"], rec["alert_result"], "import_checks" in rec) == ("repack_failed", ["sent"], False)
+    n = len(env["http"])
+    hook.main(["--audit", "radarr", "--since", "24h", "--post"])
+    (post,) = [b for m, u, b in env["http"][n:] if m == "POST"]
+    assert post["embeds"][0]["description"] == "**Film A (1979)**: the import check ran out of time"
 
 
 def test_the_audit_leaves_out_the_error_of_a_gone_file_or_a_dry_run(env):
@@ -12404,6 +12512,53 @@ def test_the_audit_leaves_out_the_error_of_a_gone_file_or_a_dry_run(env):
     (post,) = post_audit(env, [gone, dry, hook_error], gone=[gone["path"]])
     assert post["embeds"][0]["description"] == f"**Show P S01E01**: the import check failed: {why[:100]}"
     assert " broken=0 errors=2 tmdb=" in env["syslog"][-1], env["syslog"]
+
+
+def test_an_audit_line_with_no_label_names_its_file(env):
+    """A job a crash dropped has no label, see runner.requeue(). Neither has an import that failed before it read its
+    item. The post names the file, as the syslog line does."""
+    crash = {k: v for k, v in error_line("Show P", source="hook", result="error: the job process exited 1, 3 times, so the job is dropped").items()
+             if k not in ("label", "apply")}
+    (post,) = post_audit(env, [crash])
+    assert post["embeds"][0]["description"] == "**1.mkv**: the import check failed: the job process exited 1, 3 times, so the job is dropped"
+
+
+def test_an_error_line_without_a_path_shows_by_its_label(env):
+    """The line at the age limit of a Webhook job whose body names no file has a label and no path, see
+    runner.body_names(). The post gives each such line by its own label. A later error line of one label replaces the
+    earlier one, as for a file."""
+    lines = [{k: v for k, v in error_line(show, source="hook", **kw).items() if k not in ("path", "apply")}
+             for show, kw in (("Show K", {}), ("Show L", {}), ("Show K", {"result": "error: ValueError: x"}))]
+    (post,) = post_audit(env, lines)
+    assert post["embeds"][0]["description"].split("\n") == ["**Show K S01E01**: the import check failed: ValueError: x",
+                                                            "**Show L S01E01**: the import check ran out of time"]
+
+
+@pytest.mark.parametrize("clean_later", [False, True], ids=["path-error-first", "clean-run-later"])
+def test_a_label_that_equals_a_file_path_stays_apart_from_that_file(env, clean_later):
+    """A crafted Webhook body can give a line without a path a label that equals a library file's path. The audit keys
+    that line by ("label", label), see cli.open_problem(). It hides no error of the file, and a clean run of the file
+    leaves it open."""
+    path_error = error_line("Show K", source="hook")
+    crafted = dict({k: v for k, v in error_line("Show Z", source="hook", result="error: ValueError: crafted").items() if k not in ("path", "apply")},
+                   label=path_error["path"])
+    clean = dict(audit_line("Show K", 1, []), source="hook", outcome="no_change", result="no change", import_checks=True)
+    (post,) = post_audit(env, [crafted, clean] if clean_later else [path_error, crafted])
+    shown = post["embeds"][0]["description"].split("\n")
+    assert shown[0].endswith(": the import check failed: ValueError: crafted")   # the crafted label starts with "/", so it sorts first
+    assert shown[1:] == ([] if clean_later else ["**Show K S01E01**: the import check ran out of time"])
+
+
+@pytest.mark.parametrize("labels, shown", [((None, "Show K S01E01"), "Show K S01E01"), (("Show K S01E01", None), "Show K S01E01"),
+                                           (("Show K S01E01", "Show L S01E01"), "Show K S01E01")], ids=["first-none", "later-none", "two"])
+def test_an_audit_file_takes_the_first_label_its_lines_hold(env, labels, shown):
+    """An import that failed before it read its item has no label. The post of a file gives the first label that one
+    of its lines holds, here of an import error and a later undecided line of --check."""
+    error = error_line("Show K", source="hook")
+    undecided = dict(audit_line("Show K", 1, []), source="check", outcome="undecided", result="undecided: x", abstain="x")
+    lines = [{**{k: v for k, v in r.items() if k != "label"}, **({"label": x} if x else {})} for r, x in zip((error, undecided), labels)]
+    (post,) = post_audit(env, lines)
+    assert post["embeds"][0]["description"] == f"**{shown}**: the import check ran out of time and couldn't decide which tracks should play first"
 
 
 def test_the_audit_keeps_one_line_for_a_file_whose_error_reason_has_several_sentences(env):
@@ -27897,12 +28052,14 @@ def test_the_start_check_says_whether_the_burned_in_check_can_run(env, monkeypat
 
 def test_burn_run_runs_burnin_py_in_the_venv_of_language_detection(env, settings, tmp_path):
     """A stand-in for the venv's Python prints its arguments as burnin.py would print its answer. A full check passes
-    the store whose queue makes it yield, and an answer with an error raises."""
+    the store whose queue makes it yield, and an answer with an error raises. Each caller names the type of the error,
+    so a RuntimeError of burnin.py loses its own name, and an error of another type keeps it."""
     lid = tmp_path / "lid"
     (lid / "venv" / "bin").mkdir(parents=True)
     (lid / "ready").touch()
     py = lid / "venv" / "bin" / "python"
     py.write_text("#!/bin/sh\nif [ \"$2\" = /fail ]; then echo '{\"error\": \"RuntimeError: no keyframe decoded\"}'; exit 1; fi\n"
+                  "if [ \"$2\" = /gone ]; then echo '{\"error\": \"FileNotFoundError: no frame file\"}'; exit 1; fi\n"
                   "printf '{\"args\": \"%s\"}\\n' \"$*\"\n")
     py.chmod(0o755)
     settings(lid_dir=str(lid))
@@ -27914,8 +28071,10 @@ def test_burn_run_runs_burnin_py_in_the_venv_of_language_detection(env, settings
                    "--quick"], got
     got = hook.burn_run("/m/F.mkv", 0, j, ["--full", "--second"], 60, hook.store.path())["args"].split()
     assert got[-4:] == ["--full", "--second", "--yield-queue", hook.store.path()] and "--yield-gate" not in got, got
-    with pytest.raises(RuntimeError, match="no keyframe decoded"):
-        hook.burn_run("/fail", 0, j, ["--quick"], 60)
+    for path, why in (("/fail", "no keyframe decoded"), ("/gone", "FileNotFoundError: no frame file")):
+        with pytest.raises(RuntimeError) as ex:
+            hook.burn_run(path, 0, j, ["--quick"], 60)
+        assert str(ex.value) == why
     py.unlink()   # no venv: the run gives no answer, and says why
     with pytest.raises(RuntimeError, match="FileNotFoundError"):
         hook.burn_run("/m/F.mkv", 0, j, ["--quick"], 60)
