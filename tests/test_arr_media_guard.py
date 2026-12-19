@@ -3646,24 +3646,28 @@ def test_an_und_track_heard_as_the_original_is_tagged_in_the_flag_edit(env, monk
     assert (p["language"], p["language_ietf"]) == ("eng", "en") and rec["recheck"] == {"edits": 0, "undecided": None, "invariants": []}
 
 
-@pytest.mark.parametrize("heard, edits", [("kor", []), ("eng", [["track:=4", "en", "und", "language"], ["track:=4", "en", None, "language-ietf"]])])
-def test_an_und_track_beside_english_is_heard_alone_and_needs_a_second_signal(env, monkeypatch, tmp_path, heard, edits):
+@pytest.mark.parametrize("heard, note", [("kor", "a3 und -> kor: heard kor, a dub beside the eng original track"),
+                                         ("eng", "a3 und -> en: heard eng, and the item's original language")])
+def test_an_und_track_beside_english_is_heard_and_tagged(env, monkeypatch, tmp_path, heard, note):
+    """An English film with an und track beside its English ones. Heard English has two signals. Heard Korean is a dub
+    beside the English original track, so it takes its heard language alone."""
     env["probe"] = copy.deepcopy(UND_BESIDE_ENG)
     lid(env, monkeypatch, tmp_path, lambda argv: heard)
     hook.main([])
     (argv, _), = env["lid"]   # the decision plays a1 without a doubt, so only the und track a3 is heard, ffmpeg audio index 2
     assert argv[3] == "2" and argv[-3:] == ["--expect", "und", "eng"]
     rec = decided(env)
-    assert rec.get("edits", []) == edits and rec["tracks"][2]["lang"] == ("und" if heard == "kor" else "eng"), rec
-    assert heard == "eng" or ("a3 keeps und: kor (heard kor)" in rec["notes"] and "language_tag_kept" in rec["reasons"])
+    value = {"kor": "kor", "eng": "en"}[heard]   # the test's language table has no Korean, so the edit writes the code
+    assert rec["edits"] == [["track:=4", value, "und", "language"], ["track:=4", value, None, "language-ietf"]] and rec["tracks"][2]["lang"] == heard, rec
+    assert note in rec["notes"] and "language_tag_set" in rec["reasons"], rec["notes"]
 
 
-@pytest.mark.parametrize("listed, tagged", [(["Japanese", "Spanish"], [["track:=2", "es"], ["track:=3", "ja"]]), (["Japanese"], [["track:=3", "ja"]]),
-                                            (None, [["track:=3", "ja"]])])
-def test_an_import_takes_sonarrs_file_languages_from_the_record_it_asks_for(env, monkeypatch, tmp_path, listed, tagged):
+@pytest.mark.parametrize("listed, why", [(["Japanese", "Spanish"], "and the app lists it for the file"), (["Japanese"], "a dub beside the jpn original track"),
+                                         (None, "a dub beside the jpn original track")])
+def test_an_import_takes_sonarrs_file_languages_from_the_record_it_asks_for(env, monkeypatch, tmp_path, listed, why):
     """A Sonarr import of a dual-audio episode with both tracks und. The worker asks for the file record under the lock,
-    see runner.moved(), and Sonarr's languages for the file back the heard Spanish of the dub. A record with no
-    languages decides as 2.27.0 did."""
+    see runner.moved(), and Sonarr's languages for the file back the heard Spanish of the dub. A record that does not
+    list Spanish leaves the dub to the dub rule, as the Japanese track beside it is the original."""
     record = {"id": 9, "seriesId": 5, "path": env["path"], **({"languages": [{"id": 8, "name": n} for n in listed]} if listed else {})}
     as_sonarr(monkeypatch, env, {"id": 5, "title": "Show J", "originalLanguage": {"name": "Japanese"}}, SHOW_EPS[:1])
     monkeypatch.setattr(hook, "arr", lambda app, p: {"series/5": {"id": 5, "title": "Show J", "originalLanguage": {"name": "Japanese"}},
@@ -3673,9 +3677,23 @@ def test_an_import_takes_sonarrs_file_languages_from_the_record_it_asks_for(env,
     lid(env, monkeypatch, tmp_path, lambda argv: {"0": "spa", "1": "jpn"}[argv[3]])
     hook.main([])
     rec = decided(env)
-    assert [e[:2] for e in rec["edits"] if e[-1] == "language"] == tagged, rec["edits"]
-    assert ("a1 und -> es: heard spa, and the app lists it for the file" in rec["notes"]) == (len(tagged) == 2), rec["notes"]
+    assert [e[:2] for e in rec["edits"] if e[-1] == "language"] == [["track:=2", "es"], ["track:=3", "ja"]], rec["edits"]
+    assert f"a1 und -> es: heard spa, {why}" in rec["notes"], rec["notes"]
     assert rec["recheck"] == {"edits": 0, "undecided": None, "invariants": []}   # the plan after the edit holds the list too
+
+
+def test_check_apply_tags_the_dub_of_a_file_checked_before(env, monkeypatch, tmp_path):
+    """A file that a version before the dub rule checked kept its und dub. A recheck keeps the tags, so --check --apply
+    is the way to tag it (docs/design.md, "Language tags"). The English track beside the dub is the original."""
+    check_listed(env, monkeypatch)
+    env["probe"] = tracks(("video", "und", None, 1, True, {}), ("audio", "eng", None, 2, True, {"audio_channels": 6}),
+                          ("audio", "und", None, 3, False, {"audio_channels": 2}))
+    lid(env, monkeypatch, tmp_path, lambda argv: "spa")
+    hook.main(["--check", env["path"], "--apply"])
+    rec = [r for r in log_lines(env) if "schema" in r][-1]
+    (value,) = {e[1] for e in rec["edits"] if e[0] == "track:=3"}
+    assert (rec["source"], rec["outcome"], f"a2 und -> {value}: heard spa, a dub beside the eng original track" in rec["notes"]) == ("check", "edited", True), rec
+    assert env["files"][env["path"]]["tracks"][2]["properties"]["language"] == "spa"
 
 
 @pytest.mark.parametrize("listed, tagged", [(["English"], [["track:=2", "en"]]), (["Japanese"], []), (["Any", "Original", "Unknown"], [])])
@@ -3709,15 +3727,28 @@ def test_the_library_walk_gives_each_file_its_languages(monkeypatch, app):
 
 def test_a_replan_keeps_the_apps_file_languages():
     """process.replan() plans the unedited file as the run did, with the app's file languages that plan_inputs() keeps.
-    The plan inputs of 2.27.0 hold none, so their replan decides as 2.27.0 did."""
-    heard = {"a1": "spa", "a2": "jpn"}
+    The plan inputs of 2.27.0 hold none, so their replan decides as 2.27.0 did. The file holds one und track, an English
+    dub, so only the list backs its heard language."""
+    heard = {"a1": "eng"}
     ctx = types.SimpleNamespace(original="Japanese", kids=False, release="", heard=heard, spoken=["jpn"], wrong={}, unmatched=set(), read={},
-                                got=heard, known={"jpn"}, said={"jpn"}, content_lang="jpn", checked={}, app_langs={"jpn", "spa"})
+                                got=heard, known={"jpn"}, said={"jpn"}, content_lang="jpn", checked={}, app_langs={"jpn", "eng"})
+    p = json.loads(json.dumps(hook.plan_inputs(ctx)))
+    probe = tracks(("video", "und", None, 1, True, {}), ("audio", "und", None, 2, True, {"audio_channels": 2}))
+    tagged = lambda p: [e[0] for e in hook.replan(probe, p)["edits"] if e[-1] == "language"]
+    assert tagged(p) == ["track:=2"] and tagged({k: v for k, v in p.items() if k != "app_langs"}) == []
+
+
+def test_a_replan_of_inputs_saved_before_the_dub_rule_leaves_it_out():
+    """plan_inputs() keeps dubs, and process.replan() reads it. The plan inputs of 2.27.1 or older hold none, so their
+    replan leaves the und dub beside the Japanese track as that run did."""
+    heard = {"a1": "eng"}
+    ctx = types.SimpleNamespace(original="Japanese", kids=False, release="", heard=heard, spoken=["jpn"], wrong={}, unmatched=set(), read={},
+                                got=heard, known={"jpn"}, said={"jpn"}, content_lang="jpn", checked={}, app_langs={"jpn"})
     p = json.loads(json.dumps(hook.plan_inputs(ctx)))
     probe = tracks(("video", "und", None, 1, True, {}), ("audio", "und", None, 2, True, {"audio_channels": 2}),
-                   ("audio", "und", None, 3, False, {"audio_channels": 2}))
+                   ("audio", "jpn", None, 3, False, {"audio_channels": 2}))
     tagged = lambda p: [e[0] for e in hook.replan(probe, p)["edits"] if e[-1] == "language"]
-    assert tagged(p) == ["track:=2", "track:=3"] and tagged({k: v for k, v in p.items() if k != "app_langs"}) == ["track:=3"]
+    assert p["dubs"] is True and tagged(p) == ["track:=2"] and tagged({k: v for k, v in p.items() if k != "dubs"}) == []
 
 
 def test_mkvpropedit_writes_both_tags_and_the_undo_brings_the_old_ones_back(tmp_path, monkeypatch, settings):
@@ -27956,6 +27987,21 @@ def test_the_check_after_a_mute_plans_with_the_inputs_of_the_import(env, burn, m
     after = lambda n: [x[::2] for x in seen if x[1] == n][:2]   # the decide() and retag() of the plan after edit n
     assert after(1) == after(2) and after(1)[0][1][4] == ["eng", "jpn"], after(1)
     assert lines[1]["recheck"] == {"edits": 0, "undecided": None, "invariants": []}, lines[1]["recheck"]
+
+
+def test_a_burn_in_job_of_an_older_import_counts_no_dub_tag_edit(env, burn):
+    """A burn-in job that a 2.27.1 import queued. Its plan inputs hold the heard English of the und dub a2, which that
+    import left und, and no dubs. The plan after the mute leaves the dub rule out, as that import did, so the job
+    counts no further edit, and the nightly audit finds no open problem."""
+    japanese_film(env, ("eng", True, {}))
+    env["probe"] = sub_probe(("eng", True, {}), audio=(("jpn", True), ("und", False)))
+    plan = dict(plan_of(JAPANESE), got={"a2": "eng"}, said=["jpn"], app_langs=["jpn"])
+    name = queue_burn(env, inputs=dict(JAPANESE, plan=plan))
+    burn["full"] = [verdict("full", True, "eng")]
+    hook.background(name, [])
+    (rec,) = burn_lines(env)
+    assert (rec["edit_result"], rec["recheck"]) == ("edited", {"edits": 0, "undecided": None, "invariants": []}), rec
+    assert env["mkvpropedit"] == [["--edit", "track:=10", "--set", "flag-default=0"]], env["mkvpropedit"]
 
 
 def test_a_burn_in_job_turns_off_only_english_subtitles(env, burn):

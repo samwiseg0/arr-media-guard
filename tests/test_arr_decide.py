@@ -22,7 +22,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from arr_media_guard import checks, decide  # noqa: E402
+from arr_media_guard import checks, decide, lid  # noqa: E402
 
 TEST_POLICY = {"kids": {"genres": {"radarr": ["Family"], "sonarr": ["Children", "Family"]}, "profiles": ["Kids"],
                         "studios": ["Studio A"]},
@@ -307,8 +307,9 @@ def test_the_decision_rules(monkeypatch):
     r = decide.retag(langs, {"a1": "eng", "a2": "spa", "a3": "por"}, {"eng"}, table)
     assert r["edits"] == [["track:=1", "en", "und", decide.LANG_EDIT], ["track:=1", "en", None, decide.LANG_IETF],   # the undo deletes the new BCP 47 tag
                           ["track:=2", "es", "und", decide.LANG_EDIT], ["track:=2", "es", None, decide.LANG_IETF],
-                          ["track:=4", 1, None, decide.COMMENTARY_FLAG]] and r["set"] == {"a1": "eng", "a2": "spa"}, r   # its title reads as commentary
-    assert r["rules"] == ["language tag set"] * 4 + ["commentary flag set"] and r["notes"][2].startswith("a3 keeps und: por (heard por)"), r
+                          ["track:=3", "pt", "und", decide.LANG_EDIT], ["track:=3", "pt", None, decide.LANG_IETF],
+                          ["track:=4", 1, None, decide.COMMENTARY_FLAG]] and r["set"] == {"a1": "eng", "a2": "spa", "a3": "por"}, r   # its title reads as commentary
+    assert r["rules"] == ["language tag set"] * 6 + ["commentary flag set"] and r["notes"][2] == "a3 und -> pt: heard por, a dub beside the eng original track", r
     spa_eng = tagged(("audio", "eng", "en", "", True, 1), ("subtitles", "eng", "en", "", False, 2))   # a Spanish film tagged eng
     assert decide.retag(spa_eng, {"a1": "spa"}, {"spa"}, table)["edits"] == [["track:=1", "es", "eng", decide.LANG_EDIT]]
     spoken_eng = decide.retag(spa_eng, {"a1": "spa"}, {"spa"}, table, spoken={"eng", "spa"})   # TMDB lists English as spoken, which never backs the tag
@@ -469,7 +470,7 @@ def test_the_apps_file_languages_back_only_the_heard_language_of_an_und_track(mo
     r = tags(dual, {"a1": "spa", "a2": "jpn"}, listed("Japanese", "Spanish"))
     assert r["set"] == {"a1": "spa", "a2": "jpn"} and r["edits"][0] == ["track:=1", "es", "und", decide.LANG_EDIT], r
     assert r["notes"][:2] == ["a1 und -> es: heard spa, and the app lists it for the file", "a2 und -> ja: heard jpn, and the item's original language"], r
-    assert tags(dual, {"a1": "spa", "a2": "jpn"}, None)["notes"][0] == "a1 keeps und: spa (heard spa)"   # no record: as 2.27.0
+    assert tags(dual, {"a1": "spa", "a2": "jpn"}, None)["notes"][0] == "a1 und -> es: heard spa, a dub beside the jpn original track"   # no record
     assert tags(one, {"a1": "eng"}, listed("Japanese"))["notes"] == ["a1 keeps und: eng (heard eng)"]   # the list names another language
     assert tags(dual, {}, listed("Japanese", "Spanish"))["set"] == {}   # the list alone tags nothing
     for j, heard, item in ((one, {"a1": "eng"}, listed("Spanish")),   # the hearing contradicts the list
@@ -478,6 +479,54 @@ def test_the_apps_file_languages_back_only_the_heard_language_of_an_und_track(mo
                            (one, {"a1": "ori"}, listed("Original", "Unknown"))):   # Original is no Oriya
         assert tags(j, heard, item) == tags(j, heard, {}), (heard, item)
     assert checks.item_languages("Japanese", None, listed("Any", "Original", "Unknown"))[2] == set() and decide.codes("Romansh") == {"roh"}
+
+
+def test_an_und_dub_beside_the_original_track_takes_its_heard_language(monkeypatch):
+    """An und main audio track whose heard language is its only signal takes that language alone when another main
+    audio track is in the item's original language after this run (docs/design.md, "Language tags"). That other track
+    marks it as a dub. A commentary is no such track, and it takes no tag either."""
+    monkeypatch.setattr(decide, "POLICY", TEST_POLICY)
+    table = decide.language_table("English language name | ISO 639-3 code | ISO 639-2 code | ISO 639-1 code\n-----+-----\n"
+                                  "English | eng | eng | en\nSpanish | spa | spa | es\nJapanese | jpn | jpn | ja\nFrench | fre | fre | fr\n")
+    probe = lambda *ts: {"container": {"properties": {"duration": 1440 * 10**9}}, "tracks": [
+        {"type": "audio", "codec": "AAC", "properties": {"language": lang, "track_name": title, "default_track": i == 1, "uid": i}}
+        for i, (lang, title) in enumerate(ts, 1)]}
+    tags = lambda j, heard, known=("jpn",): decide.retag(j, heard, known, table, {"jpn"})   # a Japanese series
+    dub_note = "a1 und -> en: heard eng, a dub beside the jpn original track"
+    both = probe(("und", None), ("und", None))   # an English dub and the Japanese original, both und
+    r = tags(both, {"a1": "eng", "a2": "jpn"})
+    assert r["set"] == {"a1": "eng", "a2": "jpn"} and r["edits"][:2] == [["track:=1", "en", "und", decide.LANG_EDIT], ["track:=1", "en", None, decide.LANG_IETF]], r
+    assert r["notes"][:2] == [dub_note, "a2 und -> ja: heard jpn, and the item's original language"] and r["reasons"][0] == "language_tag_set", r
+    assert tags(probe(("und", None), ("jpn", None)), {"a1": "eng"})["notes"] == [dub_note]   # the original track is tagged already
+    assert decide.retag(probe(("und", None), ("jpn", None)), {"a1": "eng"}, ("jpn",), table, dubs=False)["set"] == {}   # dubs=False leaves the rule out
+    r = tags(probe(("jpn", None), ("und", None), ("und", None)), {"a2": "eng", "a3": "spa"})   # two dubs beside one original
+    assert r["set"] == {"a2": "eng", "a3": "spa"} and r["notes"] == ["a2 und -> en: heard eng, a dub beside the jpn original track",
+                                                                     "a3 und -> es: heard spa, a dub beside the jpn original track"], r
+    assert tags(both, {"a1": "jpn", "a2": "jpn"})["notes"][0] == "a1 und -> ja: heard jpn, and the item's original language"   # the two-signal rule first
+    assert tags(both, {"a1": "eng", "a2": "spa"})["set"] == {}   # no track is in the original language
+    for j, heard, known in ((probe(("und", None)), {"a1": "eng"}, ("jpn",)),   # one main audio track
+                            (both, {"a1": "eng", "a2": "jpn"}, ()),   # the original language is unknown. a2 takes jpn by TMDB's spoken languages
+                            (probe(("und", None), ("jpn", "Commentary")), {"a1": "eng"}, ("jpn",)),   # a commentary is no original track
+                            (probe(("und", "French"), ("jpn", None)), {"a1": "eng"}, ("jpn",)),   # a title that names another language
+                            (probe(("und", None), ("jpn", None)), {}, ("jpn",))):   # nothing heard
+        assert "a1" not in tags(j, heard, known)["set"], (j, heard, known)
+    tie = probe(("und", None), ("und", "English"))   # heard jpn and the title English tie on a2 when TMDB lists English as spoken
+    assert decide.retag(tie, {"a1": "spa", "a2": "jpn"}, {"jpn"}, table, {"jpn", "eng"})["set"] == {}   # so a2 stays und, and a1 is no dub
+    sub = lambda j, lang: dict(j, tracks=j["tracks"] + [{"type": "subtitles", "codec": "SubRip/SRT", "properties": {"language": lang, "uid": 9}}])
+    assert tags(sub(probe(("und", None)), "jpn"), {"a1": "eng"})["set"] == {}   # a subtitle is no original track
+    r = decide.retag(sub(probe(("jpn", None)), "und"), {}, {"jpn"}, table, read={"s1": "eng"})   # and an und subtitle is no dub
+    assert r["notes"] == ["s1 und -> en: the text reads eng, and the und tag names no language"], r
+    r = tags(probe(("kor", None), ("jpn", None), ("und", None)), {"a3": "eng"}, ("jpn", "kor"))   # the app and TMDB name two originals
+    assert r["notes"] == ["a3 und -> en: heard eng, a dub beside the kor original track"], r   # the first original track names the dub
+    r = tags(probe(("jpn", None), ("und", "Commentary")), {"a2": "eng"})   # a commentary is never heard, so it takes no tag
+    assert r["set"] == {} and r["rules"] == ["commentary flag set"], r
+    assert tags(probe(("jpn", None), ("eng", None)), {"a1": "jpn", "a2": "eng"})["edits"] == []   # a tagged track keeps its tag
+    # The rule reads the heard language that lid.combine() gives, with the track's tag and the original language expected.
+    s = lambda lang, prob: [{"lang": lang, "prob": prob}] * 3
+    assert lid.combine(s("eng", 0.95), ["und", "jpn"])[0] == "eng" and lid.combine(s("eng", 0.7), ["und", "jpn"])[0] is None   # under MIN_PROB
+    assert lid.combine(s("glg", 0.95), ["und", "spa"])[0] is None   # Galician speech beside a Spanish original is withheld (KIN)
+    r = decide.retag(probe(("und", None), ("spa", None)), {}, {"spa"}, table)   # so the dub stays und
+    assert r["set"] == {} and r["ask"] == {"a1"}, r
 
 
 def test_srt_read_finds_the_cues_mkvmerge_writes():

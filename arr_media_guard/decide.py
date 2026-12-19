@@ -578,7 +578,7 @@ def lang_key(x):
     return min(codes(x) or {x})
 
 
-def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, original=None, checked=None, app_langs=()):
+def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, original=None, checked=None, app_langs=(), dubs=True):
     """The language tag edits of one mkvmerge -J probe (docs/design.md, "Language tags"), as {"edits", "rules", "notes",
     "reasons", "set", "ask", "to_read", "mismatch", "wrong"}. heard maps an audio track's position to the language lid.py
     heard, and read a subtitle track's position to the language text_language() read in its text. known holds the
@@ -592,8 +592,12 @@ def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, origina
     only for an und track, because TMDB lists English dialogue as spoken in many foreign films, so it would back
     every lying eng tag. A language the app lists for the file is one only for the heard language of an und track,
     because the list names every language of the file. A language wins with two signals or more when no other language
-    has as many. The track signals break a tie. Only a main audio track is heard and only a subtitle is read, so no other track changes its
-    language. mul and zxx stay. A track that keeps its language gets the form of ietf_form(). A new language keeps the
+    has as many. The track signals break a tie. An und main audio track whose heard language is its only signal takes
+    that language alone when another main audio track is in the item's original language after this run. That other
+    track marks this one as a dub. A heard original language has two signals, so the dub rule never sets it. The other
+    track has its own tag or a new tag of the two-signal rule then. dubs=False leaves the dub rule out, for the first
+    pass that finds those new tags and for the replan of a run before the rule, see process.replan(). Only a main
+    audio track is heard and only a subtitle is read, so no other track changes its language. mul and zxx stay. A track that keeps its language gets the form of ietf_form(). A new language keeps the
     BCP 47 tag when that names it or a language inside it: und/yue heard as chi stays yue.
     set maps each main audio or subtitle track whose language changes to its new 639-2 code, for decide(). ask holds the
     main audio tracks not heard yet whose tag a heard language may change: und, two tags that disagree, or a title that
@@ -617,8 +621,13 @@ def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, origina
     finding."""
     ietf_of = table[1]
     key = lang_key
+    # The new tags of the two-signal rule. The dub rule never sets the original language, so beside holds the tag of
+    # each main audio track in the original language after this run.
+    first = retag(j, heard, known, table, spoken, app_langs=app_langs, dubs=False)["set"] if dubs else {}
     known, spoken, app_langs = ({key(x) for x in s if x} for s in (known, spoken, app_langs))
     tags = language_tags(j)
+    mains = (first.get(t["pos"], t["tag"]) for t in classify(j) if t["kind"] == "a" and t["role"] == "main")
+    beside = [c for c in mains if key(c) in known] if dubs else []
     out = {"edits": [], "rules": [], "notes": [], "reasons": [], "set": {}, "ask": set(), "to_read": set(), "mismatch": [], "wrong": {}}
     for t in classify(j):
         if t["pos"] not in tags:   # an ffprobe probe has no BCP 47 tag
@@ -643,9 +652,11 @@ def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, origina
         score = sorted(((len(s) + bool(main and item(k)), len(s), k) for k, (_, s) in votes.items()), reverse=True)
         win = score[0][2] if score and score[0][0] >= 2 and (len(score) == 1 or score[1][:2] < score[0][:2]) else None
         alone = win is None and t["kind"] == "s" and h and len(votes) == 1   # only the read names a language: an und tag, no title, no BCP 47
-        win = key(h) if alone else win
+        dub = win is None and main and h and len(votes) == 1 and beside   # the heard language is the only signal of the track
+        win = key(h) if alone or dub else win
         heard_it = win is not None and said in votes[win][1]
-        why = "; ".join(votes[win][1]) + (f", and {item(win)}" if main and item(win) else "") + (", and the und tag names no language" if alone else "") if win else ""
+        why = "; ".join(votes[win][1]) + (f", and {item(win)}" if main and item(win) else "") + (", and the und tag names no language" if alone else "") \
+            + (f", a dub beside the {beside[0]} original track" if dub else "") if win else ""
         value = rule = None
         if win and (split or win != key(tag)) and tag not in KEEP_TAGS and heard_it:
             value = ietf_form(ietf) if key(tag) == win else ietf_of.get(votes[win][0], votes[win][0])

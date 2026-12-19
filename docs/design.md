@@ -141,7 +141,8 @@ A file that holds only a BCP 47 tag reads as `eng` in mkvmerge's legacy field, b
 Matroska default. So a music track that holds only `zxx` reads `eng/zxx`, and its language is
 `zxx`. `mkvpropedit --set language=<tag>` writes both tags, in the same call as the flag edits.
 
-A tag changes only when two signals agree and one of them is the heard or the read language. The
+A tag changes only when two signals agree and one of them is the heard or the read language. An `und`
+subtitle and an `und` dub are the two exceptions, see below. The
 signals are the track's tag, a legacy tag that names another language than the BCP 47 tag, the heard
 language of an audio track, the read language of a subtitle, and the title's language, see "Subtitle
 text".
@@ -153,10 +154,21 @@ import reads the list from the file record that the worker asks for under the lo
 `--check` and `--sub-time` read it from the records of the library walk. The language with the most
 signals wins when it has two or more and no other language has as many.
 
+An `und` main audio track whose heard language is its only signal takes that language alone when
+another main audio track is in the item's original language after this run (owner 2026-12-19). That
+other track marks the `und` track as a dub. It counts when its tag is the original language, or
+when the two-signal rule gives it that tag in the same run. A heard original language has two
+signals, so this rule never gives a track the original language. The heard language passes the same
+checks as any heard language, see "Audio language detection". A commentary or a description track is
+never heard, and it never counts as the other track. A file with one main audio track, or with no
+known original language, gets no tag from this rule.
+
 - The hook hears a main audio track that is `und`, whose two tags disagree, or whose title names
   another language. Commentary and description tracks are never heard.
-- A Spanish dub beside the Japanese original, both `und`, gets `es` when the app lists Spanish for
-  the file. An English dub that the app lists only as Japanese stays `und`.
+- A Spanish dub beside the Japanese original, both `und`, gets `es`. The note names the app's list
+  when the app lists Spanish for the file, else the Japanese track beside the dub, as in
+  `a1 und -> es: heard spa, a dub beside the jpn original track`. An English dub that is the file's
+  one main audio track stays `und` until a second signal names English.
 - A Spanish track tagged `eng` in a Spanish film gets `es`, because the heard and the original
   language beat the tag. A title a muxer copied onto an English dub changes nothing, because the
   heard English keeps the tag.
@@ -172,6 +184,8 @@ signals wins when it has two or more and no other language has as many.
 The undo restores both tags, with a second `language-ietf` edit or a `--delete language-ietf` where
 needed. Plex shows the BCP 47 tag, else the legacy tag, and it shows `und` audio as English. Hearing
 is slow, so a first backfill over many `und` tracks can take hours. The cache makes later runs fast.
+A deep analysis and a recheck keep the tags and hear nothing. So a file that an older version
+checked gets a tag of a newer rule from the flag backfill or from `--check --apply`.
 
 ## Original language flag
 

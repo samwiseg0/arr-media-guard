@@ -1534,15 +1534,16 @@ def plan_inputs(ctx):
     burn-in job keeps them, see runner.queue_burn_in()."""
     return dict(original=ctx.original, kids=ctx.kids, release=ctx.release, heard=ctx.heard, spoken=ctx.spoken, wrong=ctx.wrong,
                 unmatched=sorted(ctx.unmatched), got=ctx.got, known=sorted(ctx.known), said=sorted(ctx.said), read=ctx.read,
-                content_lang=ctx.content_lang, checked=ctx.checked, app_langs=sorted(ctx.app_langs))
+                content_lang=ctx.content_lang, checked=ctx.checked, app_langs=sorted(ctx.app_langs), dubs=True)
 
 
 def replan(after, p):
     """The decision and the tag edits of after, the probe of an edited file, from p, the plan_inputs() of the run that
-    planned it. The import's check after its edit and a burn-in job's both use it. p of 2.27.0 or older has no app_langs."""
+    planned it. The import's check after its edit and a burn-in job's both use it. p of 2.27.0 or older has no app_langs.
+    p of 2.27.1 or older has no dubs, so its replan leaves the dub rule out, as that run did, see decide.retag()."""
     return decide.with_tags(decide.decide(after, p["original"], p["kids"], p["release"], p["heard"], p["spoken"], p["wrong"], set(p["unmatched"])),
                             decide.retag(after, p["got"], set(p["known"]), checks.langs(), set(p["said"]), p["read"], p["content_lang"], p["checked"],
-                                         p.get("app_langs") or ()))
+                                         p.get("app_langs") or (), dubs=p.get("dubs", False)))
 
 
 def muted_edits(edits, ts):

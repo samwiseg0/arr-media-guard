@@ -58,7 +58,7 @@ A track can have no language tag, or a wrong one. *Language detection* is a spee
 track whose language is in doubt. The Docker image holds it, and on a host it is optional. For subtitles, AMG counts
 common words in the text. An untagged subtitle takes the language of its text. An untagged audio track takes the heard
 language when the item's original language, a spoken language TMDB lists, or a language Sonarr or Radarr lists for the
-file, agrees. A default or forced subtitle whose text reads as another language than its tag gets a new tag, when a
+file, agrees. An untagged dub beside a track in the original language takes the heard language alone. A default or forced subtitle whose text reads as another language than its tag gets a new tag, when a
 second sign agrees. Else an alert says its language may be wrong. When no main audio track speaks the language its text
 reads as, AMG also turns off its default and forced flags. This runs at import and in the backfill.
 
