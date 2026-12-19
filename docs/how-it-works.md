@@ -135,7 +135,12 @@ A sure audio or video fault replaces every other change with a re-grab. Otherwis
   [regrabs.md](regrabs.md).
 - **Flag edit.** First a line with the full undo command goes to the decision log. Then `mkvpropedit` changes the
   default and forced flags and the language tags in place. AMG reads the file again to check every flag. It never edits
-  a file with another hard link, because the edit would also change the download client's copy. See
+  a file with another hard link, because the edit would also change the download client's copy. A file that AMG
+  cannot write keeps its flags too. It gets the "Track flag change failed" alert, or "Track change failed" when a
+  language tag is among the changes. The alert names each change AMG could not make. An edit that fails gets the same
+  alert, with its cause. The next run that applies, as `--check --apply`, makes them once the file is writable. After a
+  flag edit that
+  failed or was refused, the subtitle alerts say a flag was turned off only when the file shows it off. See
   [monitoring.md](monitoring.md#undo-an-edit).
 - **Remux.** One remux makes every subtitle change, and a header repair is one too. The new file must pass a set of
   checks before it takes the old name. The old file stays as a kept original. A kept original is a hard link in
@@ -179,9 +184,9 @@ the file, move a stretch of lines that is out of sync, and time live captions li
 subtitles by the speech, and repair garbled text. See [features.md](features.md#subtitle-match).
 
 It runs only while no import waits, and it stops between two steps when one arrives. It keeps the flags the import set,
-and it alerts only on subtitles. When the app renamed or moved the file, it checks the file at its new path. It drops
-itself when the app replaced or removed the file. A deep analysis that a
-stopped container left runs after the next start.
+and it alerts only on subtitles. When its own flag edit for a subtitle fails, it posts that alert too. When the app
+renamed or moved the file, it checks the file at its new path. It drops itself when the app replaced or removed the
+file. A deep analysis that a stopped container left runs after the next start.
 
 The import posts no subtitle alert when a deep analysis follows. It keeps those alerts in the deep analysis job. The
 deep analysis checks the subtitles again and posts once, only what it still finds wrong. So a problem it fixes gets no
@@ -192,8 +197,8 @@ them. The decision line of the deep analysis names the import's job in `from`, s
 A *recheck* is another kind of job in the background queue. After an update, AMG queues one for each file whose saved
 subtitle check the new version can improve. It repeats that check on the file, and never checks deeper. It waits behind
 the imports, the burned-in subtitle checks and the deep analyses. Like the deep analysis, it keeps the flags an earlier
-run set and alerts only on subtitles. `SUBTITLES` decides whether it fixes or only alerts. See
-[Recheck after an update](features.md#recheck-after-an-update).
+run set and alerts only on subtitles and on its own flag edit that failed. `SUBTITLES` decides whether it fixes or
+only alerts. See [Recheck after an update](features.md#recheck-after-an-update).
 
 ## 8. The burned-in subtitle check
 

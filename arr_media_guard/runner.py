@@ -467,7 +467,7 @@ def app_file(job):
     ids = job.get("ids") or {}
     if not ids.get("file_id"):
         raise LookupError("the job has no file id to ask the app about")
-    return moved(job["app"], {"file_id": ids["file_id"], "owner": ids.get("app_id"), "episode_ids": ids.get("episode_ids"), "path": job["path"]})
+    return moved(job["app"], {"file_id": ids["file_id"], "owner": ids.get("app_id"), "episode_ids": ids.get("episode_ids"), "path": job["path"]})[:3]
 
 
 def gone_for_good(job, rec):
@@ -2260,36 +2260,37 @@ def requeue(name, crash=None):
 
 
 def moved(app, job):
-    """(the file's current path, None, False) when the app moved or renamed the job's file since the import, else (None,
-    why the job is dropped, whether the app said it no longer has the file). It says so with a 404, another movie or
-    series, or other episodes. A path the app lists that this container does not see says nothing of that. The app is
+    """(the file's current path, None, False, the file record) when the app moved or renamed the job's file since the
+    import, else (None, why the job is dropped, whether the app said it no longer has the file, the file record or {}).
+    run_job() takes the item's file languages from the record, see checks.item_languages(). The app says so with a 404,
+    another movie or series, or other episodes. A path the app lists that this container does not see says nothing of that. The app is
     asked by the job's file id. Its answer must name the job's movie, or the job's series
     and the same episodes, and its path must sit under one of the app's root folders. A 404 means the app no longer has the file. That is an upgrade or a delete, and a new import
     has its own job. A job marked unseen whose file the app still lists raises Unseen. Any other error raises, and the
     job goes back to the queue, see asked()."""
     a, name = apps.ARR[app], apps.ARR[app].name
     if not job.get("file_id"):
-        return None, "the job has no file id to ask the app about", False
+        return None, "the job has no file id to ask the app about", False, {}
     fid = int(job["file_id"])
     try:
         f = apps.arr(app, f"{a.file_kind}/{fid}")
     except urllib.error.HTTPError as ex:
         if ex.code != 404: raise
-        return None, f"{name} no longer has file {fid}", True
+        return None, f"{name} no longer has file {fid}", True, {}
     owner = f.get(a.owner_key)
     if str(owner) != str(job.get("owner")):
-        return None, f"{name} file {fid} belongs to {a.kind} {owner} now", True
+        return None, f"{name} file {fid} belongs to {a.kind} {owner} now", True, f
     if not a.film and job.get("episode_ids"):
         eps = sorted(e["id"] for e in apps.arr(app, f"episode?episodeFileId={fid}"))
         if eps != regrab.job_episodes(job):
-            return None, f"{name} file {fid} holds episodes {eps} now", True
+            return None, f"{name} file {fid} holds episodes {eps} now", True, f
     if not f.get("path") or f["path"] == job.get("path") or not os.path.exists(f["path"]):
         if job.get("unseen"):   # the listener's container never saw the file, see serve.download()
             raise Unseen(f"{name} lists file {fid} at {f.get('path')}, and this container does not see it there")
-        return None, f"{name} lists file {fid} at {f.get('path')}, which is missing too", False
+        return None, f"{name} lists file {fid} at {f.get('path')}, which is missing too", False, f
     if not any(f["path"].startswith(r["path"].rstrip("/") + "/") for r in apps.arr(app, "rootfolder")):
-        return None, f"{name} lists file {fid} at {f['path']}, outside its root folders", False
-    return f["path"], None, False
+        return None, f"{name} lists file {fid} at {f['path']}, outside its root folders", False, f
+    return f["path"], None, False, f
 
 
 RETRY_WAIT = 60   # seconds before the next try of a job put back in the queue, see retry(). It doubles each try, up to an hour.
@@ -2408,7 +2409,7 @@ def run_job(name, pending, shared=False, claimed=False):
         old, gone = job.get("moved_from") or path, None
         if fid not in unit.get("deleted", []) and not (path and os.path.exists(path)):
             try:
-                new, gone, _ = asked(moved, app, job)
+                new, gone = asked(moved, app, job)[:2]
             except Unseen as ex:   # the mount may be missing or slow, so the job waits for the file as for the API
                 if time.time() - job["time"] > config.JOB_MAX_AGE:
                     raise Unchecked(f"{ex}. A day passed, so the import was never checked") from None
@@ -2452,6 +2453,7 @@ def run_job(name, pending, shared=False, claimed=False):
                 else:
                     config.DEADLINE.start(config.BUDGET)
                     label, original, runtime, want, kids, ctx = asked(apps.ARR[app].item, int(job["owner"]), fid)
+                    ctx = dict(ctx, languages=listed[3].get("languages") or [])   # the app's languages for the file, see checks.item_languages()
                     ids = {"app_id": job.get("owner"), "file_id": job.get("file_id"), "episode_ids": job.get("episode_ids"), "guids": want["guids"],
                            "slug": ctx.get("slug")}   # the slug links the alerts to the item, see apps.App.page()
                     run = process.Ctx(
@@ -2488,6 +2490,8 @@ def run_job(name, pending, shared=False, claimed=False):
                 rec["reasons"] = wrote
             if "edited" in (run.rec.get("result"), run.rec.get("edit_result")):   # the flag edit, see process.changed()
                 rec.update({k: run.rec[k] for k in ("edits", "before", "after", "undo") if k in run.rec}, edit_result="edited")
+            elif run.rec.get("edit_wrote"):   # a flag edit that failed after it wrote the file, see process.edit_wrote()
+                rec.update({k: run.rec[k] for k in ("edits", "before", "after", "undo", "edit_wrote") if k in run.rec})
     finally:
         config.DEADLINE.stop()
     if again:

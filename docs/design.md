@@ -146,11 +146,17 @@ signals are the track's tag, a legacy tag that names another language than the B
 language of an audio track, the read language of a subtitle, and the title's language, see "Subtitle
 text".
 A main audio track also has the item's original language. TMDB's spoken languages count only for an
-`und` track, because TMDB lists English as spoken for many foreign films. The language with the most
+`und` track, because TMDB lists English as spoken for many foreign films. The languages that Sonarr
+or Radarr lists for the file count only for the heard language of an `und` track, because the app
+lists every language of the file. "Any", "Original" and "Unknown" in that list name no language. An
+import reads the list from the file record that the worker asks for under the lock. A backfill,
+`--check` and `--sub-time` read it from the records of the library walk. The language with the most
 signals wins when it has two or more and no other language has as many.
 
 - The hook hears a main audio track that is `und`, whose two tags disagree, or whose title names
   another language. Commentary and description tracks are never heard.
+- A Spanish dub beside the Japanese original, both `und`, gets `es` when the app lists Spanish for
+  the file. An English dub that the app lists only as Japanese stays `und`.
 - A Spanish track tagged `eng` in a Spanish film gets `es`, because the heard and the original
   language beat the tag. A title a muxer copied onto an English dub changes nothing, because the
   heard English keeps the tag.
@@ -226,7 +232,9 @@ Original language flag.
 ## Plex
 
 After an edit, Plex re-analyzes the one item that holds the file (`PUT
-/library/metadata/<ratingKey>/analyze`), so it reads the new flags. The hook never scans a whole
+/library/metadata/<ratingKey>/analyze`), so it reads the new flags. A flag edit that failed counts when it wrote
+the file all the same: the probe after it shows an edit made, or the file's stat moved (`edit_wrote` in the decision
+line, see `process.edit_wrote()`). The hook never scans a whole
 section. With `PLEX_URL` empty, the hook and the backfill make no Plex call at all, and
 `--plex-flush` exits with a message.
 
@@ -432,8 +440,12 @@ one language share one name only when neither has a role or a title to name.
 
 **Format.** A template marks the names to look for and the key fact of an alert, see `report.bold()`. The embed bolds
 them, and the decision log, the CLI and Loki show plain text. `logs.embed()` escapes each Discord markdown character
-(`\`, `*`, `_`, `~`, a backquote and `|`), so a name never breaks the format. A text of more than two sentences gets one
-sentence a line.
+(`\`, `*`, `_`, `~`, a backquote and `|`), so a name never breaks the format. When a text names two items or more, the
+embed shows each item as a bullet, see `report.per_item()`. An item is a track, a sidecar, or the tracks or sidecars that
+one sentence names together. A bullet holds all the sentences of its item on one line, in their order. The other
+sentences of the text keep one sentence a line, and a blank line parts them from the list. Any other text of more than
+two sentences gets one sentence a line. A description over 2000 characters keeps the whole lines that fit, then a line
+"…", see `report.clipped()`.
 
 **Link.** The embed's item field shows the item's name as a link to its page in the app, above the file name. Discord
 shows no link in a field name, so the field name is then blank. The page is `/series/<titleSlug>` in Sonarr and
@@ -457,7 +469,7 @@ The subtitle hunter links the movie in the Title field of its posts, and the nig
 | `episode` | The release names another episode than the one Sonarr imported it as. The alert leads with the imported episode and its title. |
 | `content` | The evidence adds up to a re-grab. The title ends "re-grab is off" when `REGRAB` does not list `content`. |
 | `audio`, `video` | See "Broken audio", "Corrupt video" and "Whole-file check". |
-| `edit` | mkvpropedit failed, or the second probe shows the old flags. |
+| `edit` | mkvpropedit failed, `edit()` refused the edit, the second probe shows the old flags, or AMG cannot write the file. The text names each edit the file did not get, one bullet each, then the cause in plain words, see `report.failed_edit()` and `report.EDIT_ERRORS`. mkvpropedit can make some edits before it fails, and the second probe can show some edits made. So `edit()` keeps the edits that the probe after the edit does not show (`unmade` in the decision line), and the text names only those. A run whose probe shows every edit posts no `edit` alert. When the second probe shows only some edits made, the finding has `some`, and the cause says the edit made only some of the changes. The result keeps the text of 2.27.0, so the marker keeps its reason. The decision line keeps the error. A file that still opens names its default tracks when an edit was of a default flag. The text ends with "The original file was not changed." when the run wrote nothing to the file: no change of `process.changed()`, and a stat that is the run's own, see `process.wrote_file()`. Its title is "Track change failed" when a language tag is among the edits. The deep analysis and a recheck post it for their own flag edit. |
 | `damage` | The conversion of an import shows a damaged source, see "Damaged source". |
 | `repack`, `header` | A conversion or a header repair failed, and the original stays. A conversion a stopped run left alerts as `repack` too. |
 | `subtitle`, `cut` | A subtitle runs far past the end. It is not SubRip, or the file may be cut. |
@@ -516,8 +528,8 @@ the same certain fault.
 
 The silence line is -80 dB. Digital silence reads about -91 dB, and quiet real audio reads far
 louder. Clean files often log a decode error at the seek point, so a sample fails only when it also
-decodes under 95 percent of its audio. The line for an inverted chapter is no decode error, see
-"Corrupt video". The expected length comes from ffmpeg's own output stream line. mkvmerge cannot
+decodes under 95 percent of its audio. The line for an inverted chapter is no decode error, and neither is the line
+for a chapter reference to a missing track, see "Corrupt video". The expected length comes from ffmpeg's own output stream line. mkvmerge cannot
 read ASF or WMV, so there ffprobe alone finds the audio and every fault is a doubt.
 
 **Where the samples go.** They cover the later of the audio end and the video end. The ends come
@@ -586,6 +598,16 @@ whole line matches, so any other demuxer line still counts. A HandBrake 0.10.2 e
 the only error of the failed rewrite, the alert adds "A chapter in the file ends before it starts." after "rewriting
 the file failed", see `report.chapter_failed()`. A timing and a garbled-text sentence add the cause to their reason,
 see `report.CAUSE_LINES`, so a file that got the alert before posts once more on its next rerun.
+
+**A chapter reference to a missing track.** An MP4 can point the `chap` entry of a track's `tref` box at a QuickTime
+chapter track. When the file lacks that track, the mov demuxer logs `[mov,mp4,m4a,3gp,3g2,mj2 @ 0x..] [error]
+Referenced QT chapter track not found` as it opens the file. It then reads no chapter from that track. The line
+names no frame, so the windows, the audio samples and the read pass leave it out too, see `decide.QT_CHAPTER` and
+`decide.chapter()`. Only the whole line matches. Up to 2.27.0 the video of such a playable file read as "broken at 3
+of 3 places checked", so the file re-grabbed. The proof keeps
+the line, see `proof.bad_lines()`. AMG cannot prove the chapters of the copy, so the conversion of such a file still
+refuses, and its alert names ffmpeg's line. The video check saves no result, so no older verdict gets a recheck. A
+file that an older version deleted is gone, and the app keeps its grab marked as failed.
 
 Each window logs the steps between its frames in `steps`. The check holds the steps of the three windows against
 their median, as the header repair does. See "A variable frame rate" under "Header repair". Here a step of a whole
@@ -696,7 +718,8 @@ there is logged only. In AVI, MPEG-TS and VOB the read pass named no byte inside
 zero run. So in those containers every run counts, whatever the audio.
 
 A healthy file prints nothing in the read pass, except at zero padding (below). Every line counts, except the lines the
-windows skip too: ffmpeg's repeat counter, the line for an inverted chapter and the null muxer's complaint of a repeated timestamp. That complaint names
+windows skip too: ffmpeg's repeat counter, the line for an inverted chapter, the line for a chapter reference to a
+missing track and the null muxer's complaint of a repeated timestamp. That complaint names
 no byte of the file, and a healthy episode printed it. A remux printed it once a packet, so the stderr goes through a pipe and only the other lines stay.
 A line that names a byte within 1 percent of the file of a run that counts belongs to that run, so it adds no doubt.
 `-ignore_unknown` leaves out a stream of a type ffmpeg does not know, as in some MPEG-TS files. `-map -0:N` leaves
@@ -1118,8 +1141,9 @@ torrent under one download id.
 
 The code never reads the decision log back. Each line the readers need also fills the store: an
 `editing` line without its `edited` line, the time of each Plex analyze per section, and the fields
-of each decision line that the audit and `--force-convert` read. The store keeps decision rows and
-editing marks for 14 days, two weekly rotations of the log. `--audit --since` reads that window.
+of each decision line that the audit and `--force-convert` read. A flag edit that `edit()` refuses before mkvpropedit
+runs leaves a mark of its own, which an `edited` line drops too, see `checks.edit_unmade()`. The store keeps decision
+rows and both marks for 14 days, two weekly rotations of the log. `--audit --since` reads that window.
 A store error loses such a fact and never stops the job.
 
 A worker checks the store at its start with `PRAGMA quick_check`. A store that reads as no database, or fails the
@@ -1299,9 +1323,10 @@ so it waits behind every job a backfill queued. A file whose saved deep analysis
 none, see `subtitles.sub_cached()`. The alerts the job held for it count as checked again. The
 changes they name still post when `NOTIFICATION_POSTS` lists them. The import check keeps that saved result,
 because a result that asks for nothing never replaces a deeper one that still holds, see
-`subtitles.sub_cache()`. A flag edit that a hard link or a read-only file refuses asks for nothing.
-So such a file gets one deep analysis. `--drop-queued` drops the jobs a backfill queued, and the
-jobs they queued stay.
+`subtitles.sub_cache()`. A flag edit that a hard link refuses asks for nothing, so such a file gets one deep
+analysis. A flag edit that failed, or that a read-only file refuses, asks for an action, so the next apply makes it
+once the edit can land. The deep analysis of that file keeps the flags, so it asks for the same action, see "Cache and
+backfill". `--drop-queued` drops the jobs a backfill queued, and the jobs they queued stay.
 
 **The flag backfill.** A plan option runs the flag backfill, which fixes the default tracks and
 language tags. Its `--apply` posts the alerts as a job a backfill queued does, through
@@ -1473,8 +1498,9 @@ runs once. A subtitle fix plans the subtitle remux, which repairs a layout or ta
 run. A header issue alone plans the header repair. The remux carries the flag and language edits of the
 tracks it keeps, as mkvmerge track options. Its proof holds each track of the new file to the planned state, the
 properties of the original with the edits applied. A track the remux takes out counts for the decision as a track that
-does not match, so it gets no flag. A read-only file gets no edits in the remux, so its record still says
-`read_only`.
+does not match, so it gets no flag. A read-only file gets no edits in the remux. The new file takes the mode of
+the original, so the flag edit after the remux refuses too, and the record says `read_only`. A conversion of a
+read-only original ends the same way.
 
 After the remux, the run probes the new file and plans it again, as the file reads with the carried edits taken back.
 That is the plan 2.18.3 made after its remux, so the record keeps its decision and reasons. Its edits are the change
@@ -3215,7 +3241,9 @@ of the track both write U+FFFD for it, so no remux can keep the bytes, and the t
 enough, as for MP4 timed text, see "Conversion". The read of the cues already holds each block's bytes, see
 `subtitle_blocks()` and `full_read()`, so the check needs no other read. The track gets a verdict with `encoding` and
 no repair, whatever its text reads as, and it leaves the file as below. Its verdict's reason counts the cues that show
-U+FFFD. The alert says the track shows broken characters, because some of its bytes are not valid text. Garbled
+U+FFFD. The alert says the track shows broken characters, because some of its bytes are not valid text. So does the
+notice of its removal, see "Unreadable subtitles". Garbled subtitle repair 6 adds those words to the notice. A wording
+change fixes no file, so it rechecks no older result. Garbled
 subtitle repair 3 adds this check. It rechecks no older result, because a recheck reads each checked file whole again.
 A backfill with `--sub-check` and the deep analysis skip a file whose saved result still holds. So a file checked
 before is found when it or its sidecars change, when a run names it, or while its result is pending.
@@ -3293,7 +3321,10 @@ keeps them. A subtitle remux names each file in `subremux.garbled_text`, or `sub
 that does not match, and a failed one the files it removed again in `subremux.garbled_text_removed`.
 
 **The notice.** `report.unreadable_finding()` builds the one alert, "Unreadable subtitles". It names each track as
-track N of the original file and each sidecar by its name, with the file that holds its bytes. A sidecar that a
+track N of the original file and each sidecar by its name, with the file that holds its bytes. A SubRip track taken
+out for bytes that are not UTF-8 holds `encoding` in its entry, see `subtitles.sub_findings()`. The notice then says
+the track shows broken characters, because some of its bytes are not valid text. Any other track "can't be read as
+text". A sidecar that a
 conversion left beside the video as it is goes by its name alone, see "Conversion". Its charset is unknown, mkvmerge
 reads it otherwise than a player shows it, or it holds ASS or SSA text under a .srt name. Its own file still holds its
 bytes. Several such sidecars share one pair of sentences, and then a sentence per reason names them. `decide.KEPT_OUT`
@@ -3578,9 +3609,10 @@ and gets its fix.
 
   A word-check window is unsure when its heard words sit under 0.75 seconds off, its anchors sit 0.75 seconds or more
   off, and the two lie 0.8 seconds or more apart, see `subsync.unsure_window()`. Two cues shown a second early over a
-  sound move the cue starts, and the words still sit in time. The steps stand, and "unsure" holds the fit of the other
-  windows for the decision log. With `SUBTITLES=deep` the import holds the alert, and the whole-file timing of the deep
-  analysis judges every line.
+  sound move the cue starts, and the words still sit in time. The steps stand, so no fix comes, and "unsure" holds the
+  fit of the other windows. An unsure window never posts. The alert follows the fit of the other windows, see "Timing
+  outcome". Known limit: when only an unsure window hears a subtitle off, the import posts nothing. With
+  `SUBTITLES=deep` the deep analysis times every line.
 - No ratio that fits is two offsets, a different cut, and the times stay. A window 0.75 seconds or more off posts, as
   heard evidence does, see "Timing outcome". Steps whose windows each sit under that go only to the decision log and
   the backfill report.
@@ -3588,7 +3620,8 @@ and gets its fix.
   plain offset among them. Two windows cannot tell a plain offset from 24/23.976 when their offsets differ by half a
   second.
 - After the fix, 80 percent of the matched cues must fall inside their spans, and more of them than as they are
-  (`subsync.shares()`). A tie keeps the times, and the offset alerts as one the word check could not fix. Without the
+  (`subsync.shares()`). A tie keeps the times, and `refused` keeps the fix. A plain shift alerts as one offset the word
+  check could not fix, and a ratio as different amounts in parts, see "Timing outcome". Without the
   deep analysis nothing judges that alert again, so it posts even for a right track. The rule counts the matched cues
   of the word check's own windows. On a right track, the word check's line ran 0.757 seconds off at the file's start,
   7 ms past 0.75 seconds, and 1001/1000 fit its three windows. That fix moved 107 lines in time out of half a second.
@@ -3741,9 +3774,15 @@ because on a real file the first check took 70 of its 90 seconds.
 
 **Cache and backfill.** `lid.sqlite` also holds each file's saved result. It holds the version and the findings of each
 check the run made, the app, the run, and the size and mtime of its sidecars. It has a mark when it asks for an action
-that no apply made yet. A planned or failed flag edit is such an action. A flag edit that a hard link or a read-only file
-refuses asks for none. A result that asks for nothing never replaces a result of a run with
-more checks that still holds, so the import check of a backfill job keeps a deep analysis. A backfill with `--sub-check` skips a file whose result is saved for its size and mtime and its
+that no apply made yet. A planned or failed flag edit is such an action, and so is one that a read-only file refused.
+The result keeps the edits that failed or that the file refused (`unmade`). A deep analysis and a recheck hear no
+language, so they plan no language tag. Each takes the `unmade` edits that the file still lacks from the saved result,
+and its own result asks for them too, see `subtitles.sub_unmade()`. An edit the run makes leaves the ask. A
+deep analysis or a recheck keeps the flags its decision would change. When the file is read-only, or the last flag
+edit of its path did not land, its result asks for those edits too (`flags_unmade` in its decision line). The last
+edit did not land when its `editing` line has no `edited` line after it, or when `edit()` refused it before
+mkvpropedit ran, see `checks.edit_unmade()`. A flag edit that a hard link refuses asks for none. A result that asks for
+nothing never replaces a result of a run with more checks that still holds, so the import check of a backfill job keeps a deep analysis. A backfill with `--sub-check` skips a file whose result is saved for its size and mtime and its
 sidecars, comes from a run that makes every check of `--sub-check`, has no stale check, and asks for nothing more. So a
 stopped run goes on where it stopped, an apply after a dry run still acts, and a new sidecar from a program such as
 Bazarr is checked. `--sub-check` also takes a file with a sidecar that the flag backfill leaves out, and `--recheck`
@@ -3861,8 +3900,13 @@ import in an error, and the flag edit still runs. An import never reads a whole 
 is skipped, and the log says so under `unindexed`. With `SUBTITLES=deep`
 an import with a subtitle track or sidecar then queues a deep analysis of its file, see "How it runs". The deep
 analysis runs the check of `--sub-time` with the edits, the proof, the kept originals and the Plex analyze of an import,
-and it posts only its subtitle alerts. `--sub-check` adds the whole-file read and never hears the whole file, because
-that hearing of a library would take weeks.
+and it posts only its subtitle alerts. A flag edit of its own that fails or that a read-only file refuses posts too, as
+the `edit` alert. Its marker holds the file, its size and the error, as in 2.27.0. The marker of a read-only file adds its edits, so a new plan posts again. The alert names only the edits that
+are not among the `unmade` edits of the saved result, under the marker `edit_new`, see "Cache and backfill". A run
+whose edits are all among them posts no `edit` alert. So the import's alert keeps its reason, and the next import of
+the file posts it no second time. After a flag edit that failed, or that a hard link or a read-only file refused, a subtitle alert
+says it turned off only the flags the file shows off, see `process.shown_off()`. `--sub-check` adds the
+whole-file read and never hears the whole file, because that hearing of a library would take weeks.
 
 - **The whole-file read.** Old mkvmerge versions wrote no cue entry for a subtitle block, and many files in a library
   come from them. For those tracks `--sub-check`, `--sub-time` and the deep analysis read the whole file once, with
@@ -4112,7 +4156,15 @@ evidence give the stretches still off.
   line before it was heard in time. One that ends at the last anchored line runs to the subtitle's last line the same
   way (`judge.whole_stretches()`). When the timing judged nothing, the word check's own finding posts as a stretch of
   the whole file. That is a fix no check confirmed, an offset no fix lined up, or steps.
-- **A word-check window** 0.75 seconds or more off is a stretch still off. An import has only these.
+- **A word-check window** 0.75 seconds or more off is a stretch still off. An import has only these. When the word
+  check's fit finds the subtitle in time, no window is a stretch, and nothing posts. The fit takes windows within 0.3
+  seconds of their middle as one shift, and a shift under 0.75 seconds is in time, see "Subtitle match". So one window
+  can sit up to about a second off in a subtitle in time. The deep analysis takes the fit the same way when its
+  whole-file timing judged nothing. Up to 2.27.0 the import posted such a window. A plain shift that the word check
+  refused reads as one offset, as "seem about 0.9 s early". A refused ratio, and windows that no ratio explains, read as
+  off by different amounts when the windows sit more than 0.3 seconds apart. The timing record keeps the refused fix in
+  `refused`, see `subsync.timing()`. A window the fit marked unsure is no stretch, and the fit of the other windows
+  decides, see "Subtitle match". The deep analysis reads that fit too when its whole-file timing judged nothing.
 
 Live captions keep the stretches of the whole-file timing, and their alert says how many lines moved and how many
 stay off (`judge.live_facts()`). A subtitle timed by a reference or by the speech layout keeps the rules of its fit.

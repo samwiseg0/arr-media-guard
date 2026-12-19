@@ -57,10 +57,10 @@ flag in the same `mkvpropedit` call, with the same undo line.
 A track can have no language tag, or a wrong one. *Language detection* is a speech model, Whisper, that hears an audio
 track whose language is in doubt. The Docker image holds it, and on a host it is optional. For subtitles, AMG counts
 common words in the text. An untagged subtitle takes the language of its text. An untagged audio track takes the heard
-language when the item's original language, or a spoken language TMDB lists, agrees. A default or forced subtitle whose
-text reads as another language than its tag gets a new tag, when a second sign agrees. Else an alert says its language
-may be wrong. When no main audio track speaks the language its text reads as, AMG also turns off its default and forced
-flags. This runs at import and in the backfill.
+language when the item's original language, a spoken language TMDB lists, or a language Sonarr or Radarr lists for the
+file, agrees. A default or forced subtitle whose text reads as another language than its tag gets a new tag, when a
+second sign agrees. Else an alert says its language may be wrong. When no main audio track speaks the language its text
+reads as, AMG also turns off its default and forced flags. This runs at import and in the backfill.
 
 ## Subtitle match
 
@@ -189,7 +189,8 @@ At import, AMG decodes three samples of the audio that will play. It checks that
 with empty data, and decodes three short parts of it. A cover picture stored as a video track never counts as the
 video. A sure fault gets a second check from scratch. When that finds it
 too, AMG deletes the file through the app and marks the grab as failed, so the app searches again. This is a *re-grab*.
-When AMG is unsure, an alert such as "Audio may be broken" says why. A video whose frames do not all stay on the
+When AMG is unsure, an alert such as "Audio may be broken" says why. A chapter that ends before it starts, or a chapter
+track that an MP4 names but lacks, is no fault of the video or the audio. A video whose frames do not all stay on the
 screen the same time has a *variable frame rate*. At import, one amber alert says so, and AMG changes nothing for it.
 A job a backfill queued only logs it. `REGRAB` picks the faults that re-grab, and
 `REGRAB_CAP` allows 30 a day by default for each Sonarr or Radarr instance. When either stops a re-grab, an alert says
@@ -385,6 +386,9 @@ worker starts or a `--convert` run finds it. `--check --apply`, the jobs a backf
 item. `--sub-check` and `--sub-time` post nothing else. A scan or the audit posts one summary when it finds a problem.
 `arr-media-guard --test-discord` posts a test message and prints Discord's answer.
 
+An alert that names two or more subtitle tracks or subtitle files shows each one as a bullet, with all its sentences.
+The decision log and syslog keep the same words as plain text.
+
 Each alert shows two short fields side by side, under its text and above the item and file. **Check** names the check
 that found the problem. The checks are Import check, Burned-in subtitle check, Deep analysis, Recheck, Backfill check,
 Command line check, Worker start and Command line run. Backfill check is a job that `--backfill --apply` queued, and
@@ -399,7 +403,7 @@ A subtitle shows one step, the furthest its fix reached.
 | Hearing the speech | AMG could not hear enough of the speech to time the subtitles. |
 | Finding the shift | AMG heard the speech, but no one time shift fits the subtitles, as when parts of the file are off by different amounts. |
 | Testing the fix | AMG worked out new times or new text, but the result did not pass its check, so the subtitles stay as they were. |
-| Writing the file | The fix was ready, but writing it into the file failed or was skipped. AMG skips it when the file is larger than `REPACK_MAX_GB`, or the disk has less free space than twice the file's size. It also skips a file with a second hard link, such as the download client's copy. |
+| Writing the file | The fix was ready, but writing it into the file failed or was skipped. AMG skips it when the file is larger than `REPACK_MAX_GB`, or the disk has less free space than twice the file's size. It also skips a file with a second hard link, such as the download client's copy. A track flag change stops here when AMG cannot write the file. That alert names each change AMG could not make, and the next run that applies makes them once the file is writable. |
 | Replacing the file | A re-grab of the broken file, putting the old file back, or the app taking a converted file in place of the original did not finish. |
 
 Alerts name a track by its language and its role, as a player lists it: "the English SDH subtitles (track 3)". The roles

@@ -264,7 +264,7 @@ def test_the_notice_names_ass_sidecars_beside_others():
     f = lambda tracks: {"kind": "unreadable", "container": "AVI", "tracks": {n: {"unread": why} for n, why in tracks.items()}}
     head = ("Converted the AVI file to MKV. The subtitles in 3 files can't go into the MKV as they are. The conversion to MKV left them out, and "
             "the files were left beside the video as they are. ")
-    text = lambda tracks: hook.FINDINGS["unreadable"][1](f(tracks), None).replace(hook.B, "").replace(hook.E, "")   # no bold marks
+    text = lambda tracks: hook.unmarked(hook.FINDINGS["unreadable"][1](f(tracks), None))   # the plain text
     assert text({"a.1.srt": ASS, "a.2.srt": "mkvmerge drops 2 of its cues", "a.3.srt": True}) == head + (
         "The MKV would lose some of the lines of a.2.srt or show them wrong. The file a.1.srt holds ASS or SSA text under a .srt name. AMG "
         "can't tell the character set of a.3.srt.")

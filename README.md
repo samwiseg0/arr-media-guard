@@ -378,7 +378,7 @@ it, the start check and `--selftest` print one warning that names `NOTIFICATION_
 | `frame_rate` | Variable frame rate | yes |
 | `subtitle` | Subtitles run past the end | yes |
 | `sublang` | Subtitle language may be wrong | yes |
-| `edit` | Track flag change failed | yes |
+| `edit` | Track flag change failed, or Track change failed for a language tag | yes |
 | `policy` | Policy file didn't load | yes |
 | `submatch` | Wrong subtitles, for a problem left unresolved | yes |
 | `subtiming` | Subtitles out of sync, or Rewrite failed | yes |

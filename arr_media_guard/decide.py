@@ -40,7 +40,7 @@ ALIAS = [{"jpn", "jap", "japanese"}, {"ger", "german"}, {"fre", "french"}, {"chi
          {"nor", "nob", "nno", "norwegian"}, {"ice", "icelandic"}, {"may", "malay"}, {"wel", "welsh"}, {"slo", "slovak"},
          {"slv", "slovenian"}, {"srp", "serbian"}, {"hrv", "croatian"}, {"pan", "punjabi"}, {"tgl", "fil", "tagalog", "filipino"}, {"glg", "galician"},
          {"alb", "albanian"}, {"arm", "armenian"}, {"baq", "basque"}, {"geo", "georgian"}, {"mac", "macedonian"},
-         {"por", "pob", "portuguese"}, {"lav", "latvian"}, {"gle", "irish"}, {"mlt", "maltese"}]
+         {"por", "pob", "portuguese"}, {"lav", "latvian"}, {"gle", "irish"}, {"mlt", "maltese"}, {"roh", "romansh"}]
 ALIAS = [s | {TWINS[c] for c in s if c in TWINS} for s in ALIAS] + [{b, t} for b, t in TWINS.items() if all(b not in s for s in ALIAS)]
 UNTAGGED = {"und", "mul", "zxx", ""}
 # ISO 639-1 -> ISO 639-2 codes, as mkvmerge lists them (`mkvmerge --list-languages`). mkvmerge 92 also lists bh, which
@@ -578,20 +578,21 @@ def lang_key(x):
     return min(codes(x) or {x})
 
 
-def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, original=None, checked=None):
+def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, original=None, checked=None, app_langs=()):
     """The language tag edits of one mkvmerge -J probe (docs/design.md, "Language tags"), as {"edits", "rules", "notes",
     "reasons", "set", "ask", "to_read", "mismatch", "wrong"}. heard maps an audio track's position to the language lid.py
     heard, and read a subtitle track's position to the language text_language() read in its text. known holds the
-    item's original languages, the app's and TMDB's, and spoken TMDB's spoken languages, all as 639-2 codes. table is
-    language_table(). Its BCP 47 forms name the new tag of an edit.
+    item's original languages, the app's and TMDB's, spoken TMDB's spoken languages, and app_langs the languages the
+    app lists for the file, all as 639-2 codes. table is language_table(). Its BCP 47 forms name the new tag of an edit.
 
     A language changes only when two signals agree, and one of them is the heard or the read language. An und subtitle
     takes its read language alone, because its tag makes no claim, unless a title or a BCP 47 tag names a language. The
     track signals are the track's tag (see track_tag()), a legacy tag that names another language than the BCP 47 tag,
     the heard or read language and the language the title names. The item's original language is one more signal for a main audio track. A spoken language is one
     only for an und track, because TMDB lists English dialogue as spoken in many foreign films, so it would back
-    every lying eng tag. A language wins with two signals or more when no other language has as many. The track
-    signals break a tie. Only a main audio track is heard and only a subtitle is read, so no other track changes its
+    every lying eng tag. A language the app lists for the file is one only for the heard language of an und track,
+    because the list names every language of the file. A language wins with two signals or more when no other language
+    has as many. The track signals break a tie. Only a main audio track is heard and only a subtitle is read, so no other track changes its
     language. mul and zxx stay. A track that keeps its language gets the form of ietf_form(). A new language keeps the
     BCP 47 tag when that names it or a language inside it: und/yue heard as chi stays yue.
     set maps each main audio or subtitle track whose language changes to its new 639-2 code, for decide(). ask holds the
@@ -616,7 +617,8 @@ def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, origina
     finding."""
     ietf_of = table[1]
     key = lang_key
-    known, spoken, tags = {key(x) for x in known if x}, {key(x) for x in spoken if x}, language_tags(j)
+    known, spoken, app_langs = ({key(x) for x in s if x} for s in (known, spoken, app_langs))
+    tags = language_tags(j)
     out = {"edits": [], "rules": [], "notes": [], "reasons": [], "set": {}, "ask": set(), "to_read": set(), "mismatch": [], "wrong": {}}
     for t in classify(j):
         if t["pos"] not in tags:   # an ffprobe probe has no BCP 47 tag
@@ -635,7 +637,9 @@ def retag(j, heard=None, known=(), table=({}, {}), spoken=(), read=None, origina
             out["ask"].add(pos)
         if t["kind"] == "s" and h is None and tag not in KEEP_TAGS and (tag == "und" or len(votes) > 1):
             out["to_read"].add(pos)
-        item = lambda k: "the item's original language" if k in known else "TMDB's spoken languages" if tag == "und" and not split and k in spoken else None
+        und = tag == "und" and not split
+        item = lambda k: "the item's original language" if k in known else "TMDB's spoken languages" if und and k in spoken else \
+            "the app lists it for the file" if und and k == key(h) and k in app_langs else None
         score = sorted(((len(s) + bool(main and item(k)), len(s), k) for k, (_, s) in votes.items()), reverse=True)
         win = score[0][2] if score and score[0][0] >= 2 and (len(score) == 1 or score[1][:2] < score[0][:2]) else None
         alone = win is None and t["kind"] == "s" and h and len(votes) == 1   # only the read names a language: an und tag, no title, no BCP 47
@@ -1221,7 +1225,7 @@ def parse_sample(stderr, rc=0):
     """One ffmpeg volumedetect run with -loglevel level+info -> a dict.
 
     n: decoded samples, all channels. max: peak dB or None. errors: error lines that matter, which leaves out HARMLESS
-    lines and the CHAPTER line. ran: ffmpeg exited 0 with no fatal line, so the sample means something. cut: the file
+    lines and the chapter() lines. ran: ffmpeg exited 0 with no fatal line, so the sample means something. cut: the file
     ended early. rate and ch: from ffmpeg's own output stream line, never from the container's declared values. ffmpeg
     may print a first volumedetect block for a probe graph, so the last value of each field counts.
     """
@@ -1230,7 +1234,7 @@ def parse_sample(stderr, rc=0):
     out = stderr.split("Output #0", 1)[1] if "Output #0" in stderr else ""
     m = re.search(r"Audio: [^,]+, (\d+) Hz, ([^,]+),", out)
     return {"n": int(last("n_samples") or 0), "max": float(mx) if mx not in (None, "-inf", "inf") else (-91.0 if mx else None),
-            "errors": sum("[error]" in line and not any(h in line for h in HARMLESS) and not CHAPTER.fullmatch(line) for line in stderr.splitlines()),
+            "errors": sum("[error]" in line and not any(h in line for h in HARMLESS) and not chapter(line) for line in stderr.splitlines()),
             "ran": rc == 0 and "[fatal]" not in stderr, "cut": any(c in stderr for c in CUT),
             "rate": int(m.group(1)) if m else None, "ch": channels(m.group(2).strip()) if m else None}
 
@@ -1455,6 +1459,10 @@ NOISE = ("[null @", "Last message repeated", "SEI type", "low_delay flag set inc
 # logs it as it opens such a file, and ffmpeg drops the chapter. A chapter's times hold no frame, so the line is noise.
 # proof.bad_lines() keeps it, so a remux of such a file still fails its read.
 CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Chapter end time -?\d+ before start -?\d+")
+# The mov demuxer's line for an MP4 whose chapter reference, the "chap" entry of a tref box, names a track the file
+# lacks. ffmpeg logs it as it opens such a file and reads no chapter from that track. The line names no frame, so it is
+# noise as CHAPTER is. proof.bad_lines() keeps it, so a conversion of such a file still refuses.
+QT_CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Referenced QT chapter track not found")
 NO_DECODER = "no decoder found"   # ffmpeg has no decoder for the video track, such as encrypted video (encv)
 # ffmpeg's evidence of an encrypted track: the CENC FourCC of a sample entry, and the key id of a Matroska ContentEncryption
 ENCRYPTED = re.compile(r"\bencv\b|\benc_key_id\b")
@@ -1487,10 +1495,15 @@ def cover(s, streams):
     return still(s) and s is not main_video(streams)
 
 
+def chapter(line):
+    """Whether one stderr line of ffmpeg is the CHAPTER or the QT_CHAPTER line, with or without its level tag. Only the
+    whole line matches, so another line of the demuxer still counts."""
+    return any(c.fullmatch(line.strip()) for c in (CHAPTER, QT_CHAPTER))
+
+
 def noise(line):
-    """Whether one stderr line of ffmpeg is noise: it holds a text of NOISE, or it is the CHAPTER line, with or without
-    its level tag. Only the whole line matches CHAPTER, so another line of the demuxer still counts."""
-    return any(n in line for n in NOISE) or bool(CHAPTER.fullmatch(line.strip()))
+    """Whether one stderr line of ffmpeg is noise: it holds a text of NOISE, or it is a chapter() line."""
+    return any(n in line for n in NOISE) or chapter(line)
 
 
 def parse_window(stderr, rc=0):

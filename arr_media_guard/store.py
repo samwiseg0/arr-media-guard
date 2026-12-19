@@ -243,11 +243,11 @@ def add(ns, key, value=None):
 
 def decided(at, app, path, rec):
     """Keep one decision line for the audit and --force-convert, rec as JSON text, see logs.decision(). The rows and the
-    editing marks older than KEEP_DECISIONS go."""
+    editing and refused-edit marks older than KEEP_DECISIONS go."""
     with tx() as c:
         c.execute("INSERT INTO decisions VALUES (?, ?, ?, ?)", (at, app, path, rec))
         c.execute("DELETE FROM decisions WHERE at < ?", (at - KEEP_DECISIONS,))
-        c.execute("DELETE FROM kv WHERE ns = 'editing' AND at < ?", (at - KEEP_DECISIONS,))
+        c.execute("DELETE FROM kv WHERE ns IN ('editing', 'edit_refused') AND at < ?", (at - KEEP_DECISIONS,))   # see checks.edit_unmade()
 
 
 def shrink():

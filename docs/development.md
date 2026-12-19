@@ -308,8 +308,8 @@ files stay as they are until they change.
 - `SUBTITLES` decides what a recheck may do, as for an import. `off` queues nothing, and a recheck queued before
   `SUBTITLES` went off drops itself before it reads the file. `check` only alerts, and `fix` and `deep` fix. A fix that
   `check` or a dry run leaves unmade keeps the saved result pending, so a later `--sub-check --apply` makes it. A
-  recheck keeps the flags, and alerts only on subtitles, as the deep analysis does. Its decision lines have `source`
-  `recheck`.
+  recheck keeps the flags, and alerts only on subtitles and on its own flag edit that failed, as the deep analysis
+  does. Its decision lines have `source` `recheck`.
 - The recheck takes the item from the app when it is queued, as `--sub-check` does. A file no app lists gets no
   recheck.
 

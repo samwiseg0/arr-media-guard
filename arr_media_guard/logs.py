@@ -48,6 +48,7 @@ def log_facts(rec, at):
             store.put("editing", path, True, at)
         elif path and "edited" in (rec.get("result"), rec.get("edit_result")):
             store.drop("editing", path)
+            store.drop(checks.EDIT_REFUSED, path)   # see checks.edit_unmade()
         if rec.get("plex_reason") in ("plex_analyze_sent", "plex_analyze_failed"):
             s = rec.get("section") or rec.get("plex_section")   # a line with no section counts for every section
             with store.tx():   # the latest time counts, as two processes may log out of order

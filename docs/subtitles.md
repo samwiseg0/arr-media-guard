@@ -243,9 +243,11 @@ The check of an import hears two or three short parts of the audio. One of them 
 author timed badly. No single fix then fits them, and the import alerts that the subtitle is out of sync by different
 amounts. A part is unsure when its heard words sit in sync and its line starts sit three quarters of a second or more
 off, 0.8 seconds or more apart. Lines shown early over a sound before their words do that, and so do the lines of a
-real stretch out of sync. An unsure part counts toward the import's alert. With `SUBTITLES=deep` the import holds that
-alert, and the deep analysis times every line. When every place the import heard off was heard again, and nothing is
-still off there, the alert does not post.
+real stretch out of sync. An unsure part never posts, and the import judges the other parts alone. The deep analysis
+times every line. When every place the import heard off was heard again, and nothing is still off there, the alert
+does not post. Parts that sit within 0.3 seconds of one shift under three quarters of a
+second read as in sync, so the import posts nothing for them, even when one part sits three quarters of a second or
+more off.
 
 - An import fixes a frame-rate drift when a middle part of the audio confirms it. Its new times must make more lines
   show while their words are heard than the lines do now. A tie keeps the times. On a subtitle in sync, a few lines its
@@ -373,7 +375,7 @@ A track whose text reads right only in an older character set, such as Windows-1
 muxer cut bytes. AMG cannot tell which ones, so it takes that track out of the file. It does the same with a garbled
 track it cannot repair for another reason, and with a garbled ASS, SSA or WebVTT track. A SubRip track with bytes that
 are not valid text, such as one "é" stored in an older character set, goes out too. Every player shows those bytes as
-broken characters, and no rewrite of the file can keep them. It keeps the old file for
+broken characters, and no rewrite of the file can keep them. The alert says so. AMG keeps the old file for
 `KEEP_ORIGINALS_DAYS`. The track's bytes go beside the video in its own format, for example
 `Film (2001).bul.broken-encoding.srt.txt` or `Film (2001).pol.broken-encoding.ass.txt`. An ASS file keeps its styles.
 With `KEEP_ORIGINALS_DAYS` at 0, the track stays, and the alert says why.

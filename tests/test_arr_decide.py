@@ -281,6 +281,8 @@ def test_the_decision_rules(monkeypatch):
     assert decide.parse_sample("[fatal] Stream map '' matches no streams.", 234)["ran"] is False
     chap = "[matroska,webm @ 0x6339] [error] Chapter end time 2553676000000 before start 2553717000000"   # an inverted chapter, as ffmpeg opens the file
     assert decide.parse_sample(f"{chap}\n[x] [info] n_samples: 20")["errors"] == 0 and decide.parse_sample(f"{chap} again\n")["errors"] == 1
+    qt = "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x64b8] [error] Referenced QT chapter track not found"   # a chapter reference to a missing track
+    assert decide.parse_sample(f"{qt}\n[x] [info] n_samples: 20")["errors"] == 0 and decide.parse_sample(f"{qt} again\n")["errors"] == 1
     assert [decide.channels(x) for x in ("mono", "stereo", "5.1(side)", "7.1", "2.1", "quad", "12 channels", "weird")] == [1, 2, 6, 8, 3, 4, 12, None]
     assert decide.codes("Latvian") == {"lav"} and decide.codes("Irish") == {"gle"} and decide.codes("Maltese") == {"mlt"}
     # a heard language that agrees makes a bare tag certain. One that disagrees wins at HEARD (a Spanish film tagged eng).
@@ -407,6 +409,15 @@ def test_the_decision_rules(monkeypatch):
     assert decide.parse_window(f"{chap}\n" + frames(120) + "\n[h264 @ 0x2] [error] error while decoding MB 4 12, bytestream 33215")["errors"] == 1
     for line in (f"{chap} at 1:02", f"x {chap}", "[matroska,webm @ 0x3] [error] Chapter end time unknown", chap.replace("Chapter", "Track")):
         assert decide.parse_window(frames(120) + f"\n{line}")["errors"] == 1 and not decide.noise(line), line
+    # The mov demuxer's line for a chapter reference to a missing track is noise too, as ffmpeg and avwindow.py write it,
+    # with or without its level tag. A decode error after it still counts, and so does any other text.
+    qt = "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x58a7bbeb8300] [error] Referenced QT chapter track not found"
+    for line in (qt, "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x0] [error] Referenced QT chapter track not found", qt.replace("[error] ", "")):
+        assert decide.parse_window(f"{line}\n" + frames(120))["errors"] == 0 and decide.noise(line) and decide.chapter(line), line
+    assert decide.parse_window(f"{qt}\n" + frames(120) + "\n[h264 @ 0x2] [error] error while decoding MB 4 12, bytestream 33215")["errors"] == 1
+    for line in (f"{qt} at 1:02", f"x {qt}", qt.replace("QT chapter", "QT timecode"), qt.replace("not found", "not found 2")):
+        assert decide.parse_window(frames(120) + f"\n{line}")["errors"] == 1 and not decide.noise(line), line
+    assert decide.parse_window(f"{qt}\n" + frames(120))["frames"] == 120 and decide.parse_window(f"{qt}\n")["noisy"] is False
     unknown = decide.parse_window("[vist#0:0/none @ 0x8] [error] Decoding requested, but no decoder found for: none\n[fatal] Error opening output files", 234)
     assert unknown["nodecoder"] and not unknown["encrypted"] and decide.video_verdict([], [at(unknown, 263), at(unknown, 1316), ok])[0] is None
     enc = decide.parse_window("[matroska,webm @ 0x9] [error] mov FourCC not found encv.\n" + "[vist#0:0/none @ 0x8] [error] Decoding requested, but no "
@@ -438,6 +449,35 @@ def test_the_decision_rules(monkeypatch):
         raise AssertionError("a first block with no timing line must raise")
     except ValueError:
         pass
+
+
+def test_the_apps_file_languages_back_only_the_heard_language_of_an_und_track(monkeypatch):
+    """Sonarr's languages for the file are one more signal for an und main audio track (docs/design.md, "Language
+    tags"). The list names every language of the file, so it backs the heard language only, and never tags alone."""
+    monkeypatch.setattr(decide, "POLICY", TEST_POLICY)
+    table = decide.language_table("English language name | ISO 639-3 code | ISO 639-2 code | ISO 639-1 code\n-----+-----\n"
+                                  "English | eng | eng | en\nSpanish | spa | spa | es\nJapanese | jpn | jpn | ja\nOriya | ori | ori | or\n")
+    probe = lambda *ts: {"container": {"properties": {"duration": 1440 * 10**9}}, "tracks": [
+        {"type": "audio", "codec": "AAC", "properties": {"language": lang, "track_name": title, "default_track": i == 1, "uid": i}}
+        for i, (lang, title) in enumerate(ts, 1)]}
+    listed = lambda *names: {"languages": [{"id": i, "name": n} for i, n in enumerate(names)]}
+
+    def tags(j, heard, item):   # a Japanese series, as Sonarr and TMDB name it
+        known, spoken, app_langs = checks.item_languages("Japanese", {"original": "jpn", "spoken": ["jpn"]}, item)
+        return decide.retag(j, heard, known, table, spoken, original="jpn", app_langs=app_langs)
+    dual, one = probe(("und", None), ("und", None)), probe(("und", None))   # a dub beside the original, and a dub alone
+    r = tags(dual, {"a1": "spa", "a2": "jpn"}, listed("Japanese", "Spanish"))
+    assert r["set"] == {"a1": "spa", "a2": "jpn"} and r["edits"][0] == ["track:=1", "es", "und", decide.LANG_EDIT], r
+    assert r["notes"][:2] == ["a1 und -> es: heard spa, and the app lists it for the file", "a2 und -> ja: heard jpn, and the item's original language"], r
+    assert tags(dual, {"a1": "spa", "a2": "jpn"}, None)["notes"][0] == "a1 keeps und: spa (heard spa)"   # no record: as 2.27.0
+    assert tags(one, {"a1": "eng"}, listed("Japanese"))["notes"] == ["a1 keeps und: eng (heard eng)"]   # the list names another language
+    assert tags(dual, {}, listed("Japanese", "Spanish"))["set"] == {}   # the list alone tags nothing
+    for j, heard, item in ((one, {"a1": "eng"}, listed("Spanish")),   # the hearing contradicts the list
+                           (probe(("und", "Spanish")), {"a1": "jpn"}, listed("Japanese", "Spanish")),   # the list backs no title
+                           (probe(("eng", None)), {"a1": "spa"}, listed("Japanese", "Spanish")),   # a tagged track keeps its tag
+                           (one, {"a1": "ori"}, listed("Original", "Unknown"))):   # Original is no Oriya
+        assert tags(j, heard, item) == tags(j, heard, {}), (heard, item)
+    assert checks.item_languages("Japanese", None, listed("Any", "Original", "Unknown"))[2] == set() and decide.codes("Romansh") == {"roh"}
 
 
 def test_srt_read_finds_the_cues_mkvmerge_writes():

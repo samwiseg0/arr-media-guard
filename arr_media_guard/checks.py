@@ -1175,6 +1175,16 @@ def hook_edit_failed(path):
     return store.get("editing", path) is not None
 
 
+EDIT_REFUSED = "edit_refused"   # the store's ns of the paths whose flag edit process.edit() refused before mkvpropedit ran
+
+
+def edit_unmade(path):
+    """True when the last flag edit of path did not land: mkvpropedit failed or did not finish, see hook_edit_failed(),
+    or process.edit() refused it before mkvpropedit ran, see process.refusal(). An edited line drops both marks, see
+    logs.log_facts(), and the store keeps them for store.KEEP_DECISIONS."""
+    return hook_edit_failed(path) or store.get(EDIT_REFUSED, path) is not None
+
+
 REAP = threading.Lock()   # window() reaps its ffmpeg under it, see there
 
 
@@ -1642,10 +1652,13 @@ def langs():
     return LANGS[0]
 
 
-def item_languages(original, expected):
-    """The item's languages for decide.retag(): (the app's and TMDB's original languages, TMDB's spoken languages)."""
-    e = expected or {}
-    return decide.codes(original) | {e.get("original")} - {None}, set(e.get("spoken") or [])
+def item_languages(original, expected, item=None):
+    """The item's languages for decide.retag(): (the app's and TMDB's original languages, TMDB's spoken languages, the
+    languages the app lists for the file). item is the metadata context, see apps.movie_item() and apps.episode_item().
+    The app's Unknown and Any name no language, and its Original names none of its own."""
+    e, listed = expected or {}, [x.get("name") for x in (item or {}).get("languages") or []]
+    return decide.codes(original) | {e.get("original")} - {None}, set(e.get("spoken") or []), \
+        set().union(*(decide.codes(n) for n in listed if n not in ("Any", "Original")))
 
 
 def lid_carry(path, before, was=None, now=None):

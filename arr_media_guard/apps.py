@@ -305,7 +305,7 @@ class Radarr(App):
             f = movie_file(m, self.app) if paths is None or (m.get("movieFile") or {}).get("path") in paths else {}
             count += bool(f)
             if f and (not ids or m["id"] in ids):
-                out.append((f if paths is None else dict(f, movieId=m["id"]), movie_item(m, kids_profiles(self.app))))
+                out.append((f if paths is None else dict(f, movieId=m["id"]), movie_item(m, kids_profiles(self.app), f)))
         return out, count
 
     def scan_label(self, f, info):
@@ -448,7 +448,7 @@ class Sonarr(App):
             if (ids and s["id"] not in ids) or not (n if mine is None else mine):
                 continue
             eps = arr(self.app, f"episode?seriesId={s['id']}")
-            out += [(f, episode_item(s, [e for e in eps if e.get("episodeFileId") == f["id"]], eps))
+            out += [(f, episode_item(s, [e for e in eps if e.get("episodeFileId") == f["id"]], eps, f))
                     for f in arr(self.app, f"episodefile?seriesId={s['id']}") if mine is None or f.get("path") in mine]
         return out, count
 
@@ -520,30 +520,32 @@ def titles(x):
     return [p for p in pairs if p[0]]
 
 
-def movie_item(m, kids_profiles_by_id=None):
+def movie_item(m, kids_profiles_by_id=None, f=None):
     """(label, original language, listed runtime, Plex lookup, kids, ctx) for a Radarr movie. ctx is the metadata
     context of content.py: the ids, the year, the listed minutes, and the titles with the other years of the movie. Its
-    slug names the movie's page in Radarr, see App.page()."""
+    slug names the movie's page in Radarr, see App.page(). f is the file's record. Its languages go into ctx for
+    decide.retag(), see checks.item_languages()."""
     profile = (kids_profiles_by_id or {}).get(m.get("qualityProfileId"))
     years = [m.get("secondaryYear")] + [int(d[:4]) for d in (m.get(k) or "" for k in ("inCinemas", "digitalRelease", "physicalRelease"))
                                          if d[:4].isdigit()]
     ctx = {"ids": {"tmdb": m.get("tmdbId"), "imdb": m.get("imdbId")}, "year": m.get("year"), "listed": m.get("runtime") or 0,
-           "titles": titles(m) + [(None, y) for y in years if y], "slug": m.get("titleSlug")}
+           "titles": titles(m) + [(None, y) for y in years if y], "slug": m.get("titleSlug"), "languages": (f or {}).get("languages") or []}
     return (movie_label(m), (m.get("originalLanguage") or {}).get("name"), m.get("runtime") or 0,
             {"guids": guids(m, ("tmdb", "imdb")), "title": m["title"], "show": False},
             decide.kids_title("radarr", m.get("genres"), profile, m.get("studio")), ctx)
 
 
-def episode_item(s, eps, series_eps=None):
+def episode_item(s, eps, series_eps=None, f=None):
     """movie_item() for the episodes of one Sonarr file. ctx lists each episode's runtime, never their sum, because a
     segment show lists every segment at the whole slot. Its season is the first episode's, for the runtime check.
-    series_eps, all episodes of the series, saves the title check one list call per file, see episode_title()."""
+    series_eps, all episodes of the series, saves the title check one list call per file, see episode_title(). f is the
+    file's record. Its languages go into ctx for decide.retag(), see checks.item_languages()."""
     label = episode_label(s, eps)
     want = {"guids": guids(s, ("tvdb", "tmdb", "imdb")), "title": s["title"], "show": True}
     ctx = {"ids": {"tmdb": s.get("tmdbId"), "tvdb": s.get("tvdbId")}, "year": s.get("year"),
            "listed": [e.get("runtime") or 0 for e in eps], "season": eps[0].get("seasonNumber") if eps else None,
            "titles": titles(s), "series_id": s.get("id"), "episode_ids": [e["id"] for e in eps if "id" in e],
-           "anime": s.get("seriesType") == "anime", "slug": s.get("titleSlug"),
+           "anime": s.get("seriesType") == "anime", "slug": s.get("titleSlug"), "languages": (f or {}).get("languages") or [],
            **({"episodes": series_eps} if series_eps else {})}
     return (label, (s.get("originalLanguage") or {}).get("name"), episode_runtime(eps), want, decide.kids_title("sonarr", s.get("genres")),
             ctx)

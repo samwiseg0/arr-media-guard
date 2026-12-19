@@ -21,7 +21,7 @@ import json
 
 import pytest
 
-from arr_media_guard import align, judge
+from arr_media_guard import align, judge, report, subtitles
 
 FIX = {"rate": "1/1", "offset": 1.2}
 STRETCH = {"at": 823.0, "to": 846.0, "lines": 9, "late": 1.0, "clock": "whole"}
@@ -303,3 +303,106 @@ def test_steps_are_stretches_off_by_different_amounts():
     two = judge.outcome("off", off=[STRETCH, dict(STRETCH, at=900.0, to=920.0, late=-1.1)])
     assert judge.steps(two) and not judge.steps(judge.outcome("off", off=[STRETCH]))
     assert judge.steps(judge.outcome("off", off=[STRETCH], seen={"offsets": [1.0, 0.0]})) and not judge.steps(judge.outcome("in time"))
+
+
+def imported(heard, timing, subremux=None):
+    """(the outcome, the timing sentences, the subtitle_match findings) of an import whose word check heard windows at
+    (at, late) pairs, with the timing of the word check."""
+    r = {"verdict": "match", "windows": [dict(WINDOW, at=a, secs=10.0, late=late) for a, late in heard], "timing": timing}
+    rec = {"file_duration": 2500.0, "subcheck": {"s1": r}, **({"subremux": subremux} if subremux else {})}
+    rec["subjudge"] = judge.outcomes(rec, rec["subcheck"], {"s1": STARTS})
+    said = [report.unmarked(report.sub_line(x, "done")) for x in judge.alert_lines(rec, rec["subcheck"], True, {})]
+    return rec["subjudge"]["s1"], said, subtitles.sub_found(rec)["subtitle_match"]
+
+
+APART = [(300.0, -0.78), (1200.0, -1.21)]   # two windows 0.43 s apart, both off
+
+
+def test_a_fit_in_time_posts_no_window():
+    """The word check's fit takes windows -0.51 and -0.89 s off as one shift of -0.7 s, under MIN_SHIFT, so the track
+    is in time. The window at -0.89 s posts nothing, as the deep analysis judges by the same fit. 2.27.0 posted it as
+    off by different amounts."""
+    o, said, found = imported([(300.0, -0.51), (1200.0, -0.89)], {"fix": None, "why": "in time", "offset": -0.7})
+    assert (o["state"], o["off"], o["checked"], said, found) == ("in time", [], True, [], []), (o, said)
+    assert o["why"] == "the word check's fit is in time, with window -0.89 s at 1200 s", o
+    assert imported([(300.0, -0.51)], {"fix": None, "why": "in time"})[0]["why"] == "no evidence sits off after the plan"
+
+
+def test_a_refused_plain_shift_reads_as_one_offset():
+    """subsync.timing() refused a plain shift of -0.99 s, as it put no more cues in their spans. Its windows sit 0.43 s
+    apart, which the fit took as one shift, so the alert says one offset, and the saved result says off. Windows
+    subsync.TOLERANCE apart read as one offset with no refusal, as in 2.27.0."""
+    o, said, found = imported(APART, {"fix": None, "unfixed": -0.99, "refused": {"rate": "1/1", "offset": -0.99}, "why": "x"})
+    assert (o["state"], o["seen"], judge.steps(o), found) == ("off", {"unfixed": -0.99}, False, ["off"]), o
+    assert said == ["The subtitles (track 1) seem about 1.0 s early, but no fix lined them up well enough, so they were left as they "
+                    "are."], said
+    assert imported([(300.0, -0.46), (1200.0, -0.76)], {"fix": None, "unfixed": -0.61, "why": "x"})[0]["seen"] == {"unfixed": -0.61}
+
+
+@pytest.mark.parametrize("timing", [
+    {"fix": None, "unfixed": -0.92, "refused": {"rate": "1001/1000", "offset": -0.92}, "why": "x"},   # a refused ratio
+    {"fix": None, "piecewise": True, "offsets": [-0.78, -1.21], "why": "x"},   # no ratio fits
+    {"fix": None, "unfixed": -0.92, "why": "x"},   # fit() refused it, as too few cues fall in their spans after it
+    {"fix": None, "unconfirmed": {"rate": "1/1", "offset": -0.92}, "unfixed": -0.92, "why": "x"}])   # the line windows refused it
+def test_other_refusals_and_steps_keep_different_amounts(timing):
+    """Windows 0.43 s apart read as off by different amounts when no plain shift was refused: a refused ratio, a fit
+    with no ratio, and the refusals of fit() and of the line windows, whose own cues refuse one shift."""
+    o, said, found = imported(APART, timing)
+    assert (o["state"], o["seen"]["offsets"], judge.steps(o), found) == ("off", [-0.78, -1.21], True, ["off", "steps"]), o
+    assert len(said) == 1 and ("different amounts" in said[0] or "different parts" in said[0]), said
+
+
+FEW = {"fix": None, "why": "under two windows hold 3 cues whose first words matched"}
+IN_TIME = {"fix": None, "why": "in time", "offset": 0.08}
+
+
+def unsure_at(heard, at, sure):
+    """The timing of steps whose window at at is unsure, with sure the fit of the other windows, see subsync.timing()."""
+    return {"fix": None, "piecewise": True, "offsets": [late for _, late in heard], "unsure": {"at": [at], "timing": sure}, "why": "x"}
+
+
+@pytest.mark.parametrize("heard, sure", [
+    ([(300.0, -0.06), (1200.0, -0.8)], FEW),   # the steps of 2.27.0 posted "different amounts"
+    ([(200.0, 0.28), (1800.0, -1.42), (1900.0, -0.05)], IN_TIME)])
+def test_an_unsure_window_alone_posts_nothing(heard, sure):
+    """The window at 1200 or 1800 s is unsure: its heard words sit in time, and its cue starts sit off. It judges
+    nothing, and the fit of the other windows decides. Those sit in time, so the import posts nothing."""
+    at = heard[1][0]
+    o, said, found = imported(heard, unsure_at(heard, at, sure))
+    assert (o["state"], o["off"], said, found) == ("in time", [], [], []), (o, said)
+    assert o["why"] == f"no evidence sits off after the plan, without the unsure window at {at:.0f} s", o
+
+
+@pytest.mark.parametrize("heard, sure, seen", [
+    ([(300.0, -1.2), (1200.0, -0.8)], FEW, {"unfixed": -1.2}),
+    ([(200.0, -0.2), (900.0, -1.42), (1800.0, -1.1)], {"fix": None, "piecewise": True, "offsets": [-0.2, -1.1], "why": "x"}, {"offsets": [-0.2, -1.1]}),
+    ([(200.0, -0.5), (900.0, -1.42), (1800.0, -0.9)], IN_TIME, None)])
+def test_the_sure_windows_post_as_their_fit_says(heard, sure, seen):
+    """A sure window 1.2 s early posts as one offset. Sure windows with steps post their steps, without the unsure
+    window's -1.42 s. Sure windows that their fit finds in time post nothing, though one sits 0.9 s early."""
+    o, said, _ = imported(heard, unsure_at(heard, heard[1][0], sure))
+    assert (o.get("seen"), len(said)) == (seen, 1 if seen else 0), (o, said)
+
+
+@pytest.mark.parametrize("sure, seen, late", [
+    (IN_TIME, None, None),
+    ({"fix": None, "piecewise": True, "offsets": [-0.2, -1.1], "why": "x"}, {"offsets": [-0.2, -1.1]}, -1.1),
+    ({"fix": None, "unfixed": -1.1, "why": "x"}, {"unfixed": -1.1}, -1.1)])
+def test_the_deep_analysis_reads_the_fit_of_the_sure_windows(sure, seen, late):
+    """The whole-file timing anchored too few lines, so the word check's fit judges. Its steps come from an unsure
+    window. When the fit of the other windows is in time, nothing is known. Steps or one offset of the sure windows
+    still post."""
+    e, starts = whole(heard=range(10))
+    o = outcome_of(e, starts, timing=unsure_at([(200.0, -0.2), (900.0, -1.42), (1800.0, -0.05)], 900.0, sure))
+    assert (o["state"], o.get("seen"), o["off"][0]["late"] if o["off"] else None) == ("off" if seen else "unknown", seen, late), o
+
+
+@pytest.mark.parametrize("subremux, state", [({"done": True, "fixed": ["s1"]}, "partly fixed"), ({"done": False, "fixed": ["s1"]}, "off")])
+def test_a_fix_plan_judges_its_windows_where_the_fix_puts_them(subremux, state):
+    """A fix of +1.2 s took effect, and the windows sat 1.2 and 2.1 s late. After the fix one sits 0.9 s late, so the
+    track is partly fixed. A failed write leaves the fix's own stretch off. The fit's verdict was a fix, so the rule
+    for a fit in time never applies, and 2.27.0 judged both the same way."""
+    o, said, _ = imported([(300.0, 1.2), (1200.0, 2.1)], {"fix": FIX, "why": "x"}, subremux)
+    assert o["state"] == state and len(said) == 1 and "seen" not in o, (o, said)
+    if state == "partly fixed":
+        assert [(x["at"], x["late"]) for x in o["off"]] == [(1200.0, 0.9)], o

@@ -205,6 +205,9 @@ def env(tmp_path, monkeypatch, settings):
                 elif t["properties"]["uid"] == uid:
                     t["properties"][{"flag-default": "default_track", "flag-forced": "forced_track", "flag-original": "flag_original",
                                      "flag-commentary": "flag_commentary"}[name]] = bool(int(flag))
+        if os.path.exists(argv[1]):   # the real one writes the file, so its mtime moves
+            st = os.stat(argv[1])
+            os.utime(argv[1], ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     def fake_http(url, method="GET", body=None, headers=None, timeout=15):
@@ -3065,7 +3068,7 @@ def test_a_timeout_while_sampling_a_pack_uses_no_cap_count(env, monkeypatch, tmp
 @pytest.mark.parametrize("code", [2, -9])
 def test_a_failed_mkvpropedit_still_records_the_flags_it_left(env, monkeypatch, code):
     """mkvpropedit can exit 2 on the Tracks element, yet the file reads fine with the intended flags. A signal gives a
-    negative code, and fails the edit too."""
+    negative code, and fails the edit too. The file shows every edit, so no alert names one it did not get."""
     real = hook.subprocess.run
     def exits_2(argv, **kw):
         r = real(argv, **kw)   # the fixture's mkvpropedit changes the flags
@@ -3076,14 +3079,13 @@ def test_a_failed_mkvpropedit_still_records_the_flags_it_left(env, monkeypatch, 
     hook.main([])
     rec = [r for r in log_lines(env) if r.get("outcome") == "edit_failed"][0]
     assert [t["default"] for t in rec["after"] if t["pos"] in ("a1", "a2", "s1")] == [0, 1, 0]
-    assert rec["findings"][-1] == {"kind": "edit", "error": "mkvpropedit failed: Updating the 'Tracks' element failed. The file has been modified.",
-                                   "unread": None, "on": ["a2 eng"]}
+    assert rec["unmade"] == [] and "edit" not in [f["kind"] for f in rec["findings"]], rec
 
 
 def test_a_failed_mkvpropedit_that_breaks_the_file_says_so(env, monkeypatch):
     real = hook.subprocess.run
-    monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: type("R", (), {"returncode": 2, "stdout": "", "stderr": "bad"})()
-                        if argv[0] == "mkvpropedit" else real(argv, **kw))
+    monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: (open(argv[1], "ab").write(b"x"), type("R", (), {"returncode": 2, "stdout": "",
+                        "stderr": "bad"})())[1] if argv[0] == "mkvpropedit" else real(argv, **kw))   # it wrote the file and broke it
     probes = iter([copy.deepcopy(PORTUGUESE_DEFAULT)])
     def probe(p):
         try:
@@ -3093,9 +3095,10 @@ def test_a_failed_mkvpropedit_that_breaks_the_file_says_so(env, monkeypatch):
     monkeypatch.setattr(hook, "mkvmerge", probe)
     hook.main([])
     rec = [r for r in log_lines(env) if r.get("outcome") == "edit_failed"][0]
-    assert rec["after_error"] == "RuntimeError: mkvmerge: not a Matroska file" and "after" not in rec
+    assert rec["after_error"] == "RuntimeError: mkvmerge: not a Matroska file" and "after" not in rec and rec["edit_wrote"]   # its stat moved
     assert rec["findings"][-1] == {"kind": "edit", "error": "mkvpropedit failed: bad", "unread": "RuntimeError: mkvmerge: not a Matroska file",
-                                   "on": None}
+                                   "on": None, "planned": rec["edits"], "tracks": rec["before"], "changed": True}
+    assert rec["alerts"][-1].endswith("The program that changes the tracks stopped with an error. The file no longer opens."), rec["alerts"]
 
 
 def test_a_posted_alert_names_its_step_and_masks_the_secrets(env):
@@ -3103,7 +3106,9 @@ def test_a_posted_alert_names_its_step_and_masks_the_secrets(env):
     the file. A record with no source names no check. tests/test_report.py holds the title and the color of each
     finding."""
     rec = dict(app="radarr", label="Film A (1979)", path="/m/other.mkv",
-               findings=[{"kind": "edit", "error": "It failed on https://discord.invalid/ops with plex-t0ken-1234.", "unread": None, "on": None}])
+               findings=[{"kind": "edit", "error": "It failed on https://discord.invalid/ops with plex-t0ken-1234.", "unread": None, "on": None,
+                          "planned": [["track:=2", 0, 1]], "tracks": [{"pos": "a1", "sel": "track:=2", "lang": "eng", "title": "", "default": 1,
+                                                                        "role": "main", "original": None, "forced": False}], "changed": True}])
     assert hook.alert_findings(rec, 1) == ["sent"]
     e = env["http"][-1][2]["embeds"][0]
     color = hook.COLORS[hook.title(rec["findings"][0])[1]]   # the finding's own color
@@ -3651,6 +3656,68 @@ def test_an_und_track_beside_english_is_heard_alone_and_needs_a_second_signal(en
     rec = decided(env)
     assert rec.get("edits", []) == edits and rec["tracks"][2]["lang"] == ("und" if heard == "kor" else "eng"), rec
     assert heard == "eng" or ("a3 keeps und: kor (heard kor)" in rec["notes"] and "language_tag_kept" in rec["reasons"])
+
+
+@pytest.mark.parametrize("listed, tagged", [(["Japanese", "Spanish"], [["track:=2", "es"], ["track:=3", "ja"]]), (["Japanese"], [["track:=3", "ja"]]),
+                                            (None, [["track:=3", "ja"]])])
+def test_an_import_takes_sonarrs_file_languages_from_the_record_it_asks_for(env, monkeypatch, tmp_path, listed, tagged):
+    """A Sonarr import of a dual-audio episode with both tracks und. The worker asks for the file record under the lock,
+    see runner.moved(), and Sonarr's languages for the file back the heard Spanish of the dub. A record with no
+    languages decides as 2.27.0 did."""
+    record = {"id": 9, "seriesId": 5, "path": env["path"], **({"languages": [{"id": 8, "name": n} for n in listed]} if listed else {})}
+    as_sonarr(monkeypatch, env, {"id": 5, "title": "Show J", "originalLanguage": {"name": "Japanese"}}, SHOW_EPS[:1])
+    monkeypatch.setattr(hook, "arr", lambda app, p: {"series/5": {"id": 5, "title": "Show J", "originalLanguage": {"name": "Japanese"}},
+                                                     "episode?episodeFileId=9": SHOW_EPS[:1], "episodefile/9": record}[p])
+    env["probe"] = tracks(("video", "und", None, 1, True, {}), ("audio", "und", None, 2, True, {"audio_channels": 2}),
+                          ("audio", "und", None, 3, False, {"audio_channels": 2}))
+    lid(env, monkeypatch, tmp_path, lambda argv: {"0": "spa", "1": "jpn"}[argv[3]])
+    hook.main([])
+    rec = decided(env)
+    assert [e[:2] for e in rec["edits"] if e[-1] == "language"] == tagged, rec["edits"]
+    assert ("a1 und -> es: heard spa, and the app lists it for the file" in rec["notes"]) == (len(tagged) == 2), rec["notes"]
+    assert rec["recheck"] == {"edits": 0, "undecided": None, "invariants": []}   # the plan after the edit holds the list too
+
+
+@pytest.mark.parametrize("listed, tagged", [(["English"], [["track:=2", "en"]]), (["Japanese"], []), (["Any", "Original", "Unknown"], [])])
+def test_a_radarr_import_takes_the_file_languages_from_the_record_it_asks_for(env, monkeypatch, tmp_path, listed, tagged):
+    """A Radarr import of a Japanese film whose one audio track, an English dub, is und. The worker asks for the movie file
+    record under the lock, see runner.moved(). Radarr's languages for the file back the heard English, and Any,
+    Original and Unknown name no language."""
+    env["movies"]["movie/7"]["originalLanguage"] = {"name": "Japanese"}
+    env["movies"]["moviefile/11"] = {"id": 11, "movieId": 7, "path": env["path"], "languages": [{"id": i, "name": n} for i, n in enumerate(listed)]}
+    monkeypatch.setenv("radarr_moviefile_id", "11")
+    env["probe"] = tracks(("video", "und", None, 1, True, {}), ("audio", "und", None, 2, True, {"audio_channels": 2}))
+    lid(env, monkeypatch, tmp_path, lambda argv: "eng")
+    hook.main([])
+    rec = decided(env)
+    assert [e[:2] for e in rec.get("edits") or [] if e[-1] == "language"] == tagged, rec
+    assert ("a1 und -> en: heard eng, and the app lists it for the file" in rec["notes"]) == bool(tagged), rec["notes"]
+
+
+@pytest.mark.parametrize("app", ["sonarr", "radarr"])
+def test_the_library_walk_gives_each_file_its_languages(monkeypatch, app):
+    """A backfill, --check and --sub-time read the app's languages for the file from the records of the library walk."""
+    langs = [{"id": 3, "name": "Spanish"}, {"id": 8, "name": "Japanese"}]
+    monkeypatch.setattr(hook, "PROFILES", {})
+    monkeypatch.setattr(hook, "arr", lambda app, p: {"episode?seriesId=5": [dict(SHOW_EPS[0], episodeFileId=21)], "qualityprofile": [],
+                                                     "episodefile?seriesId=5": [{"id": 21, "path": "/tv/a.mkv", "languages": langs}]}[p])
+    item = {"id": 5, "title": "Show J", "statistics": {"episodeFileCount": 1}} if app == "sonarr" else \
+        {"id": 7, "title": "Film J", "movieFileId": 11, "movieFile": {"id": 11, "path": "/movies/a.mkv", "languages": langs}}
+    (_, info), = hook.ARR[app].library([item])[0]
+    assert info[5]["languages"] == langs and {"spa", "jpn"} <= hook.item_languages("Japanese", None, info[5])[2], info[5]
+
+
+def test_a_replan_keeps_the_apps_file_languages():
+    """process.replan() plans the unedited file as the run did, with the app's file languages that plan_inputs() keeps.
+    The plan inputs of 2.27.0 hold none, so their replan decides as 2.27.0 did."""
+    heard = {"a1": "spa", "a2": "jpn"}
+    ctx = types.SimpleNamespace(original="Japanese", kids=False, release="", heard=heard, spoken=["jpn"], wrong={}, unmatched=set(), read={},
+                                got=heard, known={"jpn"}, said={"jpn"}, content_lang="jpn", checked={}, app_langs={"jpn", "spa"})
+    p = json.loads(json.dumps(hook.plan_inputs(ctx)))
+    probe = tracks(("video", "und", None, 1, True, {}), ("audio", "und", None, 2, True, {"audio_channels": 2}),
+                   ("audio", "und", None, 3, False, {"audio_channels": 2}))
+    tagged = lambda p: [e[0] for e in hook.replan(probe, p)["edits"] if e[-1] == "language"]
+    assert tagged(p) == ["track:=2", "track:=3"] and tagged({k: v for k, v in p.items() if k != "app_langs"}) == ["track:=3"]
 
 
 def test_mkvpropedit_writes_both_tags_and_the_undo_brings_the_old_ones_back(tmp_path, monkeypatch, settings):
@@ -5654,14 +5721,14 @@ def test_a_cover_move_that_failed_posts_once(env, cover_mkvs, pic_mkv, tmp_path,
     REAL_RUN(["mkvmerge", "-q", "-o", str(tmp_path / "both.mkv"), str(cover_mkvs / "one.mkv"), str(pic_mkv / "flash.mkv")], check=True)
     env["http"].clear()
     rec, posts = cover_run(env, monkeypatch, tmp_path / "both.mkv")
-    assert [p[:2] for p in posts] == [("Rewrite failed", 'The **English subtitles (track 1)** and the **English subtitles (track 2, "Styled")** '
-                                       "need new times, but rewriting the file failed.\nThe original file was not changed.\nThe cover picture in "
-                                       "**video track 1** stays a video track too, so a player may show it in place of the video.")], posts
+    assert [p[:2] for p in posts] == [("Rewrite failed", '- The **English subtitles (track 1)** and the **English subtitles (track 2, "Styled")** '
+                                       "need new times, but rewriting the file failed. The original file was not changed.\n- The cover picture in "
+                                       "**video track 1** stays a video track too, so a player may show it in place of the video.")], posts   # a bullet each
     assert REAL_RUN(["mkvmerge", "-q", "-o", str(tmp_path / "two.mkv"), str(cover_mkvs / "one.mkv"), str(cover_mkvs / "one2.mkv"),
                      str(pic_mkv / "flash.mkv")], capture_output=True).returncode in (0, 1)   # picture A twice
     env["http"].clear()
     rec, posts = cover_run(env, monkeypatch, tmp_path / "two.mkv")
-    assert [p[1].split("\n")[-1] for p in posts] == ["The cover pictures in **video tracks 1 and 2** stay video tracks too, so a player may show one "
+    assert [p[1].split("\n")[-1] for p in posts] == ["- The cover pictures in **video tracks 1 and 2** stay video tracks too, so a player may show one "
                                                       "in place of the video."], posts
 
 
@@ -8863,6 +8930,65 @@ def test_a_subtitle_rewrite_of_a_file_with_an_inverted_chapter_still_fails(sync_
     before = open(path, "rb").read()
     _, result, _ = hook.resub(path, REAL_MKVMERGE(path), os.stat(path), True, {2: {"rate": "1/1", "offset": 1.0}})
     assert result.startswith("subtitle remux failed: ") and CHAPTER_LINE in result and open(path, "rb").read() == before, result
+
+
+QT_LINE = "Referenced QT chapter track not found"   # ffmpeg's line for a chapter reference to a missing track, see decide.QT_CHAPTER
+
+
+@pytest.fixture(scope="module")
+def qt_chapter(tmp_path_factory):
+    """bad.mp4, 60 s of H.264 and AAC whose video track holds a chapter reference to track 9, which the file lacks, and
+    damaged.mp4, a copy with random bytes at 52 and 87 percent. ffmpeg writes the moov after the mdat, so the new tref
+    box moves no chunk offset. One encoder thread and a fixed noise seed give the same file on every machine."""
+    if not (shutil.which("ffmpeg") and shutil.which("mkvmerge")):
+        pytest.skip("needs ffmpeg and mkvmerge")
+    d = tmp_path_factory.mktemp("qtchapter")
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=60,noise=alls=40:allf=t:all_seed=1", "-f", "lavfi",
+                "-i", "sine=frequency=440:duration=60", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M", "-g", "48", "-threads", "1", "-c:a", "aac",
+                str(d / "good.mp4")], check=True)
+    data = (d / "good.mp4").read_bytes()
+    moov = data.rindex(b"moov") - 4
+    trak = data.index(b"trak", moov) - 4   # the video track
+    end, tref = trak + struct.unpack_from(">I", data, trak)[0], struct.pack(">I4sI4sI", 20, b"tref", 12, b"chap", 9)
+    grow = lambda p: struct.pack(">I", struct.unpack_from(">I", data, p)[0] + len(tref))
+    assert data.index(b"mdat") < moov and QT_LINE not in REAL_RUN(["ffprobe", "-v", "error", str(d / "good.mp4")], capture_output=True, text=True).stderr
+    data = data[:moov] + grow(moov) + data[moov + 4:trak] + grow(trak) + data[trak + 4:end] + tref + data[end:]
+    (d / "bad.mp4").write_bytes(data)
+    for at in (0.52, 0.87):
+        data = data[:int(len(data) * at)] + noise(200 << 10) + data[int(len(data) * at) + (200 << 10):]
+    (d / "damaged.mp4").write_bytes(data)
+    return d
+
+
+def test_a_chapter_reference_to_a_missing_track_is_no_playback_error(qt_chapter, tmp_path, settings):
+    """ffmpeg logs one error line for an MP4 whose chapter reference names a track the file lacks, each time it opens
+    the file. The video windows, the audio samples and the read pass leave that line out, so the file passes every
+    check. Damage in a file with the same reference is still broken."""
+    settings(log=str(tmp_path / "log.jsonl"), state_dir=str(tmp_path))
+    path = str(qt_chapter / "bad.mp4")
+    assert QT_LINE in REAL_RUN(["ffprobe", "-v", "error", path], capture_output=True, text=True).stderr   # the line comes
+    certain, doubts, fields = hook.video_check(path)
+    assert (certain, doubts) == (None, []) and [w["errors"] for w in fields["windows"]["list"]] == [0, 0, 0], (certain, doubts, fields)
+    certain, doubts, samples = hook.check_audio(path, REAL_MKVMERGE(path), [])
+    assert (certain, doubts, [s["errors"] for s in samples]) == (None, [], [0, 0, 0, 0]), samples   # three samples and the full decode
+    got, zeros, more, f = hook.whole_check(path)
+    assert (got, zeros, more, f["ffmpeg"]["lines"], f["ffmpeg"]["noise"]) == (None, [], [], 0, 1), f
+    certain, _, fields = hook.video_check(str(qt_chapter / "damaged.mp4"))
+    assert certain and certain.startswith("the video is broken at 2 of 3 places checked"), (certain, fields)
+
+
+def test_the_conversion_of_an_mp4_with_a_chapter_reference_to_a_missing_track_still_refuses(qt_chapter, tmp_path, settings):
+    """proof.bad_lines() keeps the line that the checks leave out, so the conversion refuses and the original stays
+    as it was. The alert gives ffmpeg's line."""
+    settings(log=str(tmp_path / "log.jsonl"))
+    path = film_path(tmp_path)
+    shutil.copy(qt_chapter / "bad.mp4", path)
+    before = path.read_bytes()
+    _, result, info, new = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), True, {"app_id": 7})
+    assert re.fullmatch(rf"repack failed: ffmpeg did not read Film \(2020\)\.mkv cleanly: \[mov,mp4,m4a,3gp,3g2,mj2 @ 0x[0-9a-f]+\] {QT_LINE}", result), result
+    assert (new, path.read_bytes() == before, os.listdir(path.parent)) == (str(path), True, [path.name]), (new, info)
+    said = hook.FINDINGS["repack"][1]({"container": "MP4/QuickTime", "why": result.partition(": ")[2]}, "done")
+    assert said == f"Couldn't convert the MP4/QuickTime file to MKV, so the original was kept. F{result.partition(': f')[2]}.", said
 
 
 def test_a_read_cap_stop_with_no_error_is_no_sign_of_damage(mkvs, tmp_path, monkeypatch, settings):
@@ -17298,6 +17424,13 @@ def test_the_header_check_reads_the_converted_file(env, monkeypatch):
     assert seen and set(seen) == {b"MKV!"} and decided(env)["reasons"][0] == "repacked", seen
 
 
+def test_wrote_counts_a_failed_flag_edit_that_wrote_the_file():
+    """Re-review 2026-12-19: a backfill's --limit counts a flag edit that failed after it wrote the file, as Plex does,
+    see changed(). A failed edit that wrote nothing does not count."""
+    assert hook.wrote({"outcome": "edit_failed", "edit_wrote": True}) and hook.wrote({"outcome": "verify_failed", "edit_wrote": True})
+    assert not hook.wrote({"outcome": "edit_failed"}) and not hook.wrote({"outcome": "verify_failed"})
+
+
 def test_changed_counts_an_edit_and_a_remux_that_replaced_the_file():
     """An edit counts, also when a wrong-content verdict took the result. --sub-time leaves a conversion out."""
     assert hook.changed({"result": "edited"}) and hook.changed({"result": "would re-grab: x", "edit_result": "edited"})
@@ -21859,7 +21992,7 @@ def test_a_job_whose_episode_ids_repeat_asks_the_app_for_each_id_once(monkeypatc
     job = {"owner": "5", "file_id": "70", "episode_ids": "27,27", "path": "/tv/gone/S01E02.mkv"}
     assert hook.unit_files("sonarr", [], job)[70]["items"] == [27] and hook.job_episodes({"episode_ids": "28,27,28"}) == [27, 28]
     (tmp_path / "S01E02.mkv").write_bytes(b"x")
-    assert hook.moved("sonarr", job) == (str(tmp_path / "S01E02.mkv"), None, False)   # the app's one episode is the job's
+    assert hook.moved("sonarr", job)[:3] == (str(tmp_path / "S01E02.mkv"), None, False)   # the app's one episode is the job's
 
 
 @pytest.mark.parametrize("fail", [TimeoutError("timed out"), ConnectionResetError("the app restarts")])
@@ -22066,6 +22199,8 @@ def test_a_dry_run_says_what_apply_would_do_with_a_track_that_does_not_match(env
         assert ex.value.code == hook.SUB_TIME_MISSED
     done = [r for r in log_lines(env) if r.get("outcome")][-1]
     unwritten = {k: v for k, v in line.items() if k != "saved"}   # an apply whose remux did not run wrote no file of the text
+    if case == "hardlinked":   # the hard link kept the flags too, so the line claims none, see process.shown_off()
+        unwritten.update(flags_off=False, no_flags=True)
     assert done["apply"] and done["findings"] == [{"kind": "submatch", "lines": [unwritten]}], done["findings"]
     assert hook.sub_time_report(done, "done") in capsys.readouterr().out
 
@@ -23615,7 +23750,7 @@ def test_a_verdict_edit_keeps_its_result_when_the_decision_abstains(env, monkeyp
     hearing(env, monkeypatch, {"s1": talk.cues(talk.OTHER)})
     monkeypatch.setattr(hook, "sub_whole", lambda *a, **k: ({}, {}))
     cached, analyzed = [], []
-    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending: cached.append(pending))
+    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending, unmade=(): cached.append(pending))
     monkeypatch.setattr(hook, "plex_after", lambda app, source, rec, want: analyzed.append(rec["path"]) or {})
     if how == "unlisted":
         unlisted(env, monkeypatch)
@@ -23943,7 +24078,7 @@ def test_a_deep_analysis_that_fixed_the_subtitles_and_then_errs_posts_nothing_st
     remux, and the held alert of that track goes unposted, because the remux fixed it."""
     one_alert_film(env, monkeypatch, settings, "fixed")
     real = hook.sub_cache
-    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending, unmade=(): (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
                         if mode == "deep" else real(path, rec, mode, app, pending))
     hook.main([])
     _, (deep,) = two_lines(env)
@@ -23982,7 +24117,7 @@ def test_a_remux_that_only_lengthened_ends_before_an_error_leaves_the_held_timin
     one_alert_film(env, monkeypatch, settings, "left")
     monkeypatch.setattr(hook, "flash_check", lambda path, j, sides, full=False, stop=None: {"s1": [(a, t, b, b + 1.0) for a, b, t in REF]})
     real = hook.sub_cache
-    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending, unmade=(): (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
                         if mode == "deep" else real(path, rec, mode, app, pending))
     hook.main([])
     _, (deep,) = two_lines(env)
@@ -25406,9 +25541,9 @@ def test_garbled_repair_2_rechecks_every_result_that_made_the_check_once():
     """Version 2 checks .srt sidecars and ASS, SSA and WebVTT tracks, and takes out what version 1 read back from a
     one-byte codepage. A result names no codec, so each result of version 1 of a run that makes the check is stale,
     with or without a finding. An import makes no garbled check, so its result stays, and so does one of version 2.
-    Version 3 takes out a SubRip track with bytes that are not UTF-8, and version 4 keeps right CJK cues. Neither
-    rechecks a result."""
-    assert hook.SUB_CHECKS["garbled_repair"] == {"version": 5, "fixes": {2: None}}
+    Version 3 takes out a SubRip track with bytes that are not UTF-8, and version 4 keeps right CJK cues. Version 6
+    words such a track by its broken characters in the notice of its removal. None of them rechecks a result."""
+    assert hook.SUB_CHECKS["garbled_repair"] == {"version": 6, "fixes": {2: None}}
     for mode in ("sub_check", "sub_time", "deep"):
         old = saved(mode)
         old["checks"]["garbled_repair"]["version"] = 1
@@ -25979,7 +26114,8 @@ def test_sub_time_takes_out_a_subrip_track_with_bytes_that_are_not_utf8(env, mon
     """Three tracks run 2 s late against the English one, and the Dutch one also holds a byte that is not UTF-8. Every
     remux writes U+FFFD for such a byte, so --sub-time --apply gives the Dutch track the garbled verdict with encoding
     and no repair. The same proven remux retimes the French and the Spanish track and takes the Dutch one out. Its
-    packets go beside the video byte for byte, and the notice names that file. A dry run says what --apply would do."""
+    packets go beside the video byte for byte. The notice says the track shows broken characters and names that file.
+    A dry run says what --apply would do."""
     real_resub = hook.resub
     dut = not_utf8_film(env, tmp_path)
     late = talk.moved_to(REF, offset=2.0)
@@ -26011,7 +26147,10 @@ def test_sub_time_takes_out_a_subrip_track_with_bytes_that_are_not_utf8(env, mon
     assert [t["properties"]["language"] for t in new["tracks"] if t["type"] == "subtitles"] == ["eng", "fre", "spa"], new["tracks"]
     got = REAL_SUBTITLE_CUES(env["path"], new, {"s2", "s3"})
     assert all(abs(c[0][0] - REF[0][0]) < 0.02 for c in got.values()), {p: c[0] for p, c in got.items()}
-    assert f"can't be read as text, so they were removed and saved beside the file as {os.path.basename(side)}." in out, out
+    (told,) = [f for f in rec["findings"] if f["kind"] == "unreadable"]
+    assert told["tracks"]["s4"]["encoding"] is True, told
+    assert "The Dutch subtitles (track 4 of the original file) show broken characters, because some of their bytes aren't valid text. They were " \
+        f"removed and saved beside the file as {os.path.basename(side)}." in out, out
 
 
 @pytest.mark.parametrize("action, fails", [("alert", False), ("remove", False), ("alert", True), ("remove", True)])
@@ -26048,7 +26187,7 @@ def test_a_track_taken_out_as_unreadable_is_never_said_to_stay(env, monkeypatch,
     assert rm["done"] is not fails and "s4" not in rm["removed"], rm
     assert said(rec) == (stays if fails else []), rec["findings"]
     assert ("may be from another episode or version. They were left as they are." in out) is (fails and action == "alert"), out
-    assert ("can't be read as text, so they were removed and saved beside the file as" in out) is not fails, out
+    assert ("aren't valid text. They were removed and saved beside the file as" in out) is not fails, out
 
 
 def test_a_cut_read_gets_no_repair_and_no_flash_ends(garbled_mkv, pic_mkv, monkeypatch):
@@ -28602,7 +28741,7 @@ def test_check_deep_analysis_that_errs_after_its_remux_posts_nothing_stale(env, 
     one_alert_film(env, monkeypatch, settings, "fixed")
     check_listed(env, monkeypatch)
     real = hook.sub_cache
-    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+    monkeypatch.setattr(hook, "sub_cache", lambda path, rec, mode, app, pending, unmade=(): (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
                         if mode == "deep" else real(path, rec, mode, app, pending))
     with pytest.raises(SystemExit):
         hook.main(["--check", env["path"], "--apply"])
@@ -29387,6 +29526,12 @@ def test_the_read_pass_reads_only_ffmpegs_error_lines():
     got = {"kept": [], "lines": 0, "noise": 0}
     hook.copy_lines(io.StringIO(f"{chap}\n{chap} again\n"), got)
     assert got == {"kept": [f"{chap} again"], "lines": 1, "noise": 1}, got
+    qt = "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x58a7] Referenced QT chapter track not found"   # a chapter reference to a missing track is noise too
+    assert D.parse_copy(f"{qt}\n{line}\n", 0, size) == {"ran": True, "lines": 1, "pos": [500], "at": [0.5], "loose": 0, "truncated": 0, "noise": 1,
+                                                     "first": [line], "kinds": {"container": 1}, "audio": []}
+    got = {"kept": [], "lines": 0, "noise": 0}
+    hook.copy_lines(io.StringIO(f"{qt}\n{qt} again\n"), got)
+    assert got == {"kept": [f"{qt} again"], "lines": 1, "noise": 1}, got
     opened = "[in#0 @ 0x5d41] Error opening input: Invalid data found when processing input\nError opening input file x.mkv.\n"
     output = "[out#0/null @ 0x60ce] Cannot map stream #0:2 - unsupported type.\nError opening output file -.\n"
     nested = "[matroska,webm @ 0x5c2] Element at 0x1f4 ending at 0xe6cb0ee exceeds containing master element ending at 0x266057"

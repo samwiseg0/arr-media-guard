@@ -344,12 +344,13 @@ def timing(got, cues, duration, gain=True):
     """fit() of the windows of got with MIN_CUES anchors or more, see anchors(). A window with fewer names no offset.
     When the other windows leave the fit short of evidence, "few" lists the start of each such window, for a longer
     window. A fix holds "spans", see shares(). With gain, a fix must put more matched cues in their spans than the
-    cues have as they are, else the times stay with "unfixed". A right track whose line ran 7 ms past MIN_SHIFT at the
-    file's start got a fix of 1001/1000, which moved 107 lines in time out of half a second. --sub-time and the deep
+    cues have as they are, else the times stay with "unfixed", and "refused" keeps the fix, so the judge tells a plain
+    shift from a ratio, see judge.window_words(). A right track whose line ran 7 ms past MIN_SHIFT at the file's start
+    got a fix of 1001/1000, which moved 107 lines in time out of half a second. --sub-time and the deep
     analysis pass gain False, as the whole-file timing takes the place of the fix, see subtitles.sub_whole(). When the
     windows fit no ratio and some are unsure, see unsure_window(), the fit runs again without them. When that fit gives
     no fix and waits for no middle window, "unsure" holds the starts of the unsure windows in "at" and that fit in
-    "timing". The steps stand."""
+    "timing". The steps stand, so no fix comes, and the alert follows that fit, see judge.sure()."""
     ends = [anchors(g["pairs"], cues) for g in got]
     few = [g.get("at") for g, e in zip(got, ends) if len(e) < MIN_CUES]
     pairs = [p for g in got for p in g["pairs"]]
@@ -364,7 +365,7 @@ def timing(got, cues, duration, gain=True):
         was, now = shares(pairs, cues, r["fix"])
         r = dict(r, spans=[round(was, 3), round(now, 3)])
         if gain and now <= was:
-            r = {"fix": None, "unfixed": r["fix"]["offset"], "spans": r["spans"], "why": f'{r["why"]}, but {was:.0%} sit in them as they are, so the times stay'}
+            r = {"fix": None, "unfixed": r["fix"]["offset"], "refused": r["fix"], "spans": r["spans"], "why": f'{r["why"]}, but {was:.0%} sit in them as they are, so the times stay'}
     return dict(r, few=few) if few and not (r["fix"] or r.get("piecewise") or "unfixed" in r or r["why"] == "in time") else r
 
 

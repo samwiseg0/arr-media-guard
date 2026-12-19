@@ -54,6 +54,9 @@ IMPORT = {"name": "Check", "value": "Import check", "inline": True}   # the inli
 CHAPTER_LINE = "[matroska,webm @ 0x55d0c0a1b2c0] Chapter end time 2553676000000 before start 2553717000000"   # see decide.CHAPTER
 
 # (finding, alert title, color, text in the done tense). LANGS names the track languages.
+# Tracks before a failed flag edit, as runner.flags() gives them, see report.failed_edit()
+EDIT_A1 = {"pos": "a1", "sel": "track:=2", "lang": "und", "title": "", "default": 1, "role": "main", "original": None, "forced": False}
+EDIT_S1 = {"pos": "s1", "sel": "track:=4", "lang": "eng", "title": "", "default": 1, "role": "full", "original": None, "forced": True}
 FINDINGS = [
     ({"kind": "language", "want": "English", "has": ["por"]}, "Wrong audio language", "amber", "The audio is Portuguese, but it should be English."),
     ({"kind": "language", "want": "English or Spanish", "has": ["por", "fre"]}, "Wrong audio language", "amber",
@@ -115,17 +118,24 @@ FINDINGS = [
     ({"kind": "sublang", "mismatch": ["subtitle track 1 is tagged English, but its text reads as Romanian"], "muted": []},
      "Subtitle language may be wrong", "amber", "Subtitle track 1 is tagged English, but its text reads as Romanian. Nothing else confirms another "
      "language, so the tag was kept."),
-    ({"kind": "edit", "error": "VERIFY FAILED, flags did not change", "unread": None, "on": ["a2 eng", "s1 eng"]}, "Track flag change failed",
-     "amber", "Couldn't change which tracks play by default. The edit ran, but the flags did not change. The file "
+    # A failed flag edit: each edit it did not make, the cause, the default tracks after an edit of a default flag, and
+    # the closing sentence of a run that wrote nothing
+    ({"kind": "edit", "error": "VERIFY FAILED, flags did not change", "unread": None, "on": ["a2 eng", "s1 eng"], "changed": True,
+      "planned": [["track:=4", 0, 1]], "tracks": [EDIT_S1]}, "Track flag change failed", "amber",
+     "Couldn't turn the default flag off for the English subtitles (track 1). The edit ran, but the tracks did not change. The file "
      "still opens, and its default tracks are the English audio (track 2) and the English subtitles (track 1)."),
-    ({"kind": "edit", "error": "mkvpropedit failed: x", "unread": "RuntimeError: mkvmerge: could not open the file", "on": None},
-     "Track flag change failed", "amber", "Couldn't change which tracks play by default. Mkvpropedit failed: x. The file no longer opens. "
-     "RuntimeError: mkvmerge: could not open the file"),
-    ({"kind": "edit", "error": "mkvpropedit failed: x", "unread": None, "on": None}, "Track flag change failed", "amber",
-     "Couldn't change which tracks play by default. Mkvpropedit failed: x."),
-    ({"kind": "edit", "error": "VERIFY FAILED, flags did not change", "unread": None, "on": []}, "Track flag change failed", "amber",
-     "Couldn't change which tracks play by default. The edit ran, but the flags did not change. The file "
-     "still opens, and no track plays by default."),
+    ({"kind": "edit", "error": "mkvpropedit failed: x", "unread": "RuntimeError: mkvmerge: could not open the file", "on": None, "changed": True,
+      "planned": [["track:=2", "en", "und", "language"]], "tracks": [EDIT_A1]},
+     "Track change failed", "amber", "Couldn't tag the audio (track 1) as English. The program that changes the tracks stopped with an "
+     "error. The file no longer opens."),
+    ({"kind": "edit", "error": "mkvpropedit failed: x", "unread": None, "on": None, "changed": False,
+      "planned": [["track:=4", 0, 1, "flag-forced"]], "tracks": [EDIT_S1]}, "Track flag change failed", "amber",
+     "Couldn't turn the forced flag off for the English subtitles (track 1). The program that changes the tracks stopped with an error. "
+     "The original file was not changed."),
+    ({"kind": "edit", "error": "VERIFY FAILED, flags did not change", "unread": None, "on": [], "changed": True,
+      "planned": [["track:=2", 0, 1], ["track:=4", 0, 1, "flag-forced"]], "tracks": [EDIT_A1, EDIT_S1]}, "Track flag change failed", "amber",
+     "Couldn't turn the default flag off for the audio (track 1). Couldn't turn the forced flag off for the English subtitles (track 1). "
+     "The edit ran, but the tracks did not change. The file still opens, and no track plays by default."),
     ({"kind": "policy", "file": "/etc/arr-media-guard/policy.json", "error": "line 3: a comma is missing", "action": {"code": "no_policy",
      "file": "Film A.mkv"}}, "Policy file didn't load", "amber",
      "/etc/arr-media-guard/policy.json didn't load, so no tracks are changed until it's fixed. line 3: a comma is missing"),
@@ -150,7 +160,7 @@ FINDINGS = [
      "(track 1). The original file was not changed."),
     ({"kind": "burned_in", "lang": "eng", "english": True, "audio": "jpn", "tracks": ["s1"], "edit": "read_only", "result": "read-only, not edited"}, "Burned-in subtitles", "amber",
      "The video has English subtitles burned in, and the audio is Japanese. Couldn't turn off the English subtitles (track 1), because the file "
-     "is read-only. The original file was not changed."),
+     "is read-only for AMG. The original file was not changed."),
     ({"kind": "burned_in", "lang": "eng", "english": True, "audio": "jpn", "tracks": ["s1"], "not_mkv": True}, "Burned-in subtitles", "amber",
      "The video has English subtitles burned in, and the audio is Japanese. The file isn't MKV, so the English subtitles (track 1) stay on."),
     ({"kind": "burned_in", "lang": "eng", "english": True, "audio": "und"}, "Burned-in subtitles", "amber",
@@ -270,6 +280,39 @@ FINDINGS = [
     ({"kind": "repack", "container": "AVI", "why": "the packet data of stream video 0 (mpeg4) differ",
       "causes": [{"refusal": "another refusal", "stream": "audio 1", "riff_tail": {"bytes": 356, "packets": 1}}]}, "Conversion to MKV failed", "amber",
      "Couldn't convert the AVI file to MKV, so the original was kept. The packet data of stream video 0 (mpeg4) differ."),
+    # A read-only file: six edits of an untagged audio and subtitle track of an English series
+    ({"kind": "edit", "error": "read-only, not edited", "unread": None, "on": None, "changed": False,
+      "planned": [["track:=2", "en", "und", "language"], ["track:=2", "en", None, "language-ietf"], ["track:=2", 1, None, "flag-original"],
+                  ["track:=3", "en", "und", "language"], ["track:=3", "en", None, "language-ietf"], ["track:=3", 1, None, "flag-original"]],
+      "tracks": [{"pos": "a1", "sel": "track:=2", "lang": "und", "title": "", "default": 1, "role": "main", "original": None, "forced": False},
+                 {"pos": "s1", "sel": "track:=3", "lang": "und", "title": "", "default": 0, "role": "full", "original": None, "forced": False}]},
+     "Track change failed", "amber", "Couldn't mark the English audio (track 1) and the English subtitles (track 1) as the original "
+     "language. Couldn't tag the audio (track 1) as English. Couldn't tag the subtitles (track 1) as English. The file is read-only for AMG. "
+     "The original file was not changed."),
+    # The run replaced the file in a remux first, so it says nothing of the original
+    ({"kind": "edit", "error": "read-only, not edited", "unread": None, "on": None, "changed": True,
+      "planned": [["track:=2", 0, 1], ["track:=4", 1, 0, "flag-forced"]],
+      "tracks": [{"pos": "a1", "sel": "track:=2", "lang": "por", "title": "", "default": 1, "role": "main", "original": None, "forced": False},
+                 {"pos": "s1", "sel": "track:=4", "lang": "eng", "title": "Signs", "default": 0, "role": "forced", "original": None, "forced": False}]},
+     "Track flag change failed", "amber", "Couldn't turn the default flag off for the Portuguese audio (track 1). Couldn't turn the forced flag "
+     "on for the English forced subtitles (track 1, \"Signs\"). The file is read-only for AMG."),
+    # The two refusals of process.edit() before the write
+    ({"kind": "edit", "error": "not edited, as a flag edit would put the 700 bytes past its end inside the Matroska Segment: a blank gap",
+      "unread": None, "on": ["a1 eng"], "changed": False, "planned": [["track:=4", 0, 1]], "tracks": [EDIT_S1]}, "Track flag change failed", "amber",
+     "Couldn't turn the default flag off for the English subtitles (track 1). A change in place would break the layout of the file, and "
+     "AMG could not rewrite the file instead. The file still opens, and its default tracks are the English audio (track 1). The original "
+     "file was not changed."),
+    ({"kind": "edit", "error": "not edited: the run was stopped", "unread": None, "on": [], "changed": False,
+      "planned": [["track:=2", 1, None, "flag-commentary"]], "tracks": [EDIT_A1]}, "Track flag change failed", "amber",
+     "Couldn't turn the commentary flag on for the audio (track 1). The run was stopped before the change. The original file was not changed."),
+    # A track taken out for bytes that are not UTF-8 names its broken characters. A garbled track keeps its words.
+    ({"kind": "unreadable", "kept": "/k/F.mkv", "tracks": {"s3": {"lang": "eng", "sidecar": "/m/Film A (1979).eng.broken-encoding.srt.txt", "encoding": True},
+                                                         "s5": {"lang": "pol", "sidecar": "/m/Film A (1979).pol.broken-encoding.srt.txt"}}},
+     "Unreadable subtitles", "amber",
+     "The English subtitles (track 3 of the original file) show broken characters, because some of their bytes aren't valid text. They were "
+     "removed and saved beside the file as Film A (1979).eng.broken-encoding.srt.txt. The Polish subtitles (track 5 of the original file) can't "
+     "be read as text, so they were removed and saved beside the file as Film A (1979).pol.broken-encoding.srt.txt. The original file is kept at "
+     "/k/F.mkv."),
 ]
 
 # (action, the end it gives the title of broken audio, its text). Each text ends with the restore, see restored().
@@ -684,6 +727,17 @@ def test_each_finding_has_its_title_color_and_text(f, title, color, text):
     assert h.texts(f, "done", LANGS)[0] == text
 
 
+@pytest.mark.parametrize("error, why", [("VERIFY FAILED, flags did not change", "The edit ran, but it made only some of the changes."),
+                                       ("mkvpropedit failed: x", "The program that changes the tracks stopped with an error.")])
+def test_a_failed_edit_that_made_some_edits_words_its_cause(error, why):
+    """A verify failure with some edits made keeps the error of 2.27.0, so its marker keeps its reason, and "some" of
+    the finding words its cause. A failed mkvpropedit names its own cause."""
+    f = {"kind": "edit", "error": error, "unread": None, "on": [], "changed": True, "some": True,
+         "planned": [["track:=4", 0, 1, "flag-forced"]], "tracks": [EDIT_S1]}
+    assert h.texts(f, "done", LANGS)[0] == f"Couldn't turn the forced flag off for the English subtitles (track 1). {why}"
+    assert h.reason(f, {}) == h.reason(dict(f, some=False), {})
+
+
 @pytest.mark.parametrize("a, end, text", ACTIONS)
 def test_each_action_has_its_title_and_text(a, end, text):
     f = {"kind": "audio", "certain": SILENT, "action": a}
@@ -1044,10 +1098,10 @@ def test_the_unreadable_subtitles_notice_names_each_track_and_its_file(sent, set
                       "sdh": False, "forced": n == 4}
     f = {"kind": "unreadable", "container": "MP4/QuickTime", "kept": "/k/Film A.mp4", "tracks": {"s4": side(4), "s2": side(2)}}
     got, rec = changed(findings=[f], header_repair={}, subremux={}, edits=[], whole={}, flash={}, subcheck={})
-    assert got == ["sent"] and described(sent) == [("Unreadable subtitles", "Converted the MP4/QuickTime file to MKV.\nThe **Persian subtitles (track 2 of "
-        "the original file)** can't be read as text, so they were removed and saved beside the file as **Film A (1979).per.2.broken-encoding.srt.txt**.\n"
-        "The **Persian forced subtitles (track 4 of the original file)** can't be read as text, so they were removed and saved beside the file as "
-        "**Film A (1979).per.4.broken-encoding.srt.txt**.\nThe original file is kept at /k/Film A.mp4.")], described(sent)
+    assert got == ["sent"] and described(sent) == [("Unreadable subtitles", "Converted the MP4/QuickTime file to MKV.\n\n- The **Persian subtitles (track 2 "
+        "of the original file)** can't be read as text, so they were removed and saved beside the file as **Film A (1979).per.2.broken-encoding.srt.txt**.\n"
+        "- The **Persian forced subtitles (track 4 of the original file)** can't be read as text, so they were removed and saved beside the file as "
+        "**Film A (1979).per.4.broken-encoding.srt.txt**.\n\nThe original file is kept at /k/Film A.mp4.")], described(sent)
     assert h.render(rec, "log")["alerts"] == ["unreadable: " + h.unmarked(h.texts(f, "done")[0])]
 
 
@@ -1861,9 +1915,9 @@ def test_an_embed_bolds_the_names_and_escapes_their_markdown():
     lines = [{"code": "check_times", "track": "s1", "why": "x", "fix": {"offset": 139.06, "rate": "1/1"}}, {"code": "removed", "track": "s2",
              "why": "x", "kept": "/k/F_1.mkv"}]
     (e,) = h.render(decision(findings=[{"kind": "subtiming", "lines": lines}], tracks=[{"i": "s1", "lang": "eng"}, {"i": "s2", "lang": "spa"}]), "embed")
-    assert e["description"] == ("The **English subtitles (track 1)** are **about 2 min 19 s late**.\nSUBTITLES is set to check, so they were left as "
-                                "they are.\nThe **Spanish subtitles (track 2)** don't match what's said in the audio.\nRemoved them and kept the "
-                                "original file at /k/F\\_1.mkv.")
+    assert e["description"] == ("- The **English subtitles (track 1)** are **about 2 min 19 s late**. SUBTITLES is set to check, so they were left as "
+                                "they are.\n- The **Spanish subtitles (track 2)** don't match what's said in the audio. Removed them and kept the "
+                                "original file at /k/F\\_1.mkv.")   # one bullet a track, see report.markdown()
 
 
 def track(i, role="full", name="", lang="eng", **kw):
@@ -1933,15 +1987,16 @@ def test_every_output_names_a_track_alike():
                                                             {"code": "stays", "track": "s3", "why": "x", "gone": False, "result": None,
                                                              "kept_back": "check", "flags_off": False}]}])
     (e,) = h.render(rec, "embed")
-    assert e["description"].startswith("The **English SDH subtitles (track 1 of the original file)** don't match"), e["description"]
-    assert "The **English forced subtitles (track 2)** don't match" in e["description"], e["description"]
+    assert e["description"].startswith("- The **English SDH subtitles (track 1 of the original file)** don't match"), e["description"]
+    assert "\n- The **English forced subtitles (track 2)** don't match" in e["description"], e["description"]
     log = h.render(rec, "log")["alerts"][0]
     assert "The English SDH subtitles (track 1) don't match" in log and "The English forced subtitles (track 3) don't match" in log, log
     after = [{"pos": "s1", "sel": "track:=1", "lang": "eng", "title": "Signs & Songs", "default": 1, "role": "forced", "forced": True}]
     edited = decision(after=after, edits=[["track:=1", 1, 0, "flag-default"]], findings=[], result="edited")
     assert h.unmarked(h.edit_change(edited, {"flags": set()})[1]) == \
         'Turned the default flag on for the English forced subtitles (track 1, "Signs & Songs").'
-    failed = {"kind": "edit", "error": "VERIFY FAILED, flags did not change", "unread": None, "on": ["s1 eng"]}
+    failed = {"kind": "edit", "error": "VERIFY FAILED, flags did not change", "unread": None, "on": ["s1 eng"], "changed": True,
+              "planned": [["track:=1", 1, 0]], "tracks": after}
     (e,) = h.render(dict(edited, findings=[failed]), "embed")
     assert e["description"].endswith('its default tracks are the **English forced subtitles (track 1, "Signs & Songs")**.'), e["description"]
 
@@ -1980,19 +2035,20 @@ def test_tracks_with_a_role_or_a_title_keep_their_own_names():
 
 def test_an_embed_breaks_its_lines_only_at_the_sentence_ends_of_its_template():
     """A library record: the file name in an edit error holds "KS Rover Vs. Moped", and the label of another show holds
-    markdown. The embed breaks no line inside a fact, and escapes the markdown of the field too. The decision line
-    keeps its plain text."""
+    markdown. The alert names the cause in plain words, and the decision line keeps the error. The embed breaks no line
+    inside a fact, and escapes the markdown of the field too. The decision line keeps its plain text."""
     f = {"kind": "edit", "error": "mkvpropedit failed: Error: The file 'KS Rover Vs. Moped.mkv' is not a Matroska file.", "unread": None,
-         "on": ["a1 eng"]}
+         "on": ["a1 eng"], "changed": True, "planned": [["track:=4", 0, 1]], "tracks": [EDIT_S1]}
     rec = decision(findings=[f], label="S*T*A*R Show S01E01", path="/tv/S_T_A_R.mkv")
     (e,) = h.render(rec, "embed")
-    assert e["description"] == ("Couldn't change which tracks play by default.\nMkvpropedit failed: Error: The file 'KS Rover Vs. Moped.mkv' is "
-                                "not a Matroska file.\nThe file still opens, and its default tracks are the **English audio (track 1)**.")
+    assert e["description"] == ("Couldn't turn the default flag off for the **English subtitles (track 1)**.\nThe program that changes the "
+                                "tracks stopped with an error.\nThe file still opens, and its default tracks are the **English audio (track 1)**.")
     assert e["fields"] == [IMPORT, {"name": "Stopped at", "value": "Writing the file", "inline": True},
                            {"name": "S\\*T\\*A\\*R Show S01E01", "value": "S\\_T\\_A\\_R.mkv", "inline": False}]
-    assert h.render(rec, "log")["alerts"] == ["edit: Couldn't change which tracks play by default. Mkvpropedit failed: Error: The file 'KS Rover "
-                                              "Vs. Moped.mkv' is not a Matroska file. The file still opens, and its default tracks are the "
+    assert h.render(rec, "log")["alerts"] == ["edit: Couldn't turn the default flag off for the English subtitles (track 1). The program that "
+                                              "changes the tracks stopped with an error. The file still opens, and its default tracks are the "
                                               "English audio (track 1)."]
+    assert rec["findings"][0]["error"].endswith("is not a Matroska file.")   # the decision line keeps the error
 
 
 # The step where the fix of each golden stopped, by its place in FINDINGS, ACTIONS and SUB_LINES, as the Stopped at field
@@ -2001,7 +2057,8 @@ STOPPED = {"findings": {14: "Converting to MKV", 15: "Replacing the file", 16: "
                         22: "Writing the file", 23: "Writing the file", 24: "Writing the file", 25: "Writing the file",
                         32: "Writing the file", 33: "Writing the file", 40: "Writing the file", 41: "Writing the file", 45: "Writing the file",
                         46: "Writing the file", 47: "Writing the file", 48: "Writing the file", 49: "Writing the file", 50: "Writing the file",
-                        59: "Writing the file", 62: "Converting to MKV", 63: "Converting to MKV", 64: "Converting to MKV"},
+                        59: "Writing the file", 62: "Converting to MKV", 63: "Converting to MKV", 64: "Converting to MKV",
+                        65: "Writing the file", 66: "Writing the file", 67: "Writing the file", 68: "Writing the file"},
            "actions": {5: "Replacing the file", 8: "Replacing the file", 10: "Replacing the file", 11: "Replacing the file",
                        15: "Replacing the file", 16: "Replacing the file", 19: "Replacing the file"},
            "sub_lines": {1: "Writing the file", 4: "Writing the file", 5: "Writing the file", 6: "Writing the file",
@@ -2185,6 +2242,103 @@ def test_a_cut_description_ends_at_a_whole_line_with_an_ellipsis():
     line = h.clipped(h.markdown(h.bold("between 4.9 s late " * 20)), 50)
     assert len(line) <= 50 and line.endswith("late**…") and line.count("**") == 2, line
     assert not h.clipped(h.escaped("_" * 600), 100).endswith("\\…")   # a cut escape leaves no lone backslash
+
+
+# A tester's alert of 2026-12-12: three subtitle tracks out of sync on a deep analysis. The tracks are made up.
+SYNC_TRACKS = [track("s1", "sdh", "English SDH"), track("s5", "full", "Spanish (Latin American)", lang="spa"), track("s9", lang="dut"),
+               track("s10", lang="nor")]
+OUT_OF_SYNC = [{"code": "off", "track": "s10", "ref": "s1", "offsets": [-0.02, -38.0]}, {"code": "off", "track": "s5", "ref": "s1", "offsets": [0.1, -37.9]},
+               {"code": "off", "track": "s9", "ref": "s1", "offsets": [0.0, -37.8]}]
+VS = "compared with the {}English SDH subtitles (track 1){} by different amounts in different parts of the file"
+SHIFT = "One shift can't fix that, so they were left as they are."
+
+
+def test_an_alert_of_several_tracks_gives_each_track_a_bullet():
+    """A tester asked for bullet points in long alerts, 2026-12-12. Owner 2026-12-19: when an alert names two tracks or
+    sidecars or more, each one is a bullet with all its sentences. An alert of one keeps the text of 2.27.0, and the
+    decision log stays plain."""
+    rec = decision(source="deep_analysis", tracks=SYNC_TRACKS, findings=[{"kind": "subtiming", "lines": OUT_OF_SYNC}])
+    vs = VS.format("**", "**")
+    assert h.render(rec, "embed")[0]["description"] == (
+        f"- The **Norwegian subtitles (track 10)** are out of sync {vs}, **up to 38.0 s early**. {SHIFT}\n"
+        f'- The **Spanish subtitles (track 5, "Spanish (Latin American)")** are out of sync {vs}, **between 0.1 s late and 37.9 s early**. {SHIFT}\n'
+        f"- The **Dutch subtitles (track 9)** are out of sync {vs}, **up to 37.8 s early**. {SHIFT}")
+    vs = VS.format("", "")
+    assert h.render(rec, "log")["alerts"] == [   # as 2.27.0
+        f"subtiming: The Norwegian subtitles (track 10) are out of sync {vs}, up to 38.0 s early. {SHIFT} The Spanish subtitles (track 5, "
+        f'"Spanish (Latin American)") are out of sync {vs}, between 0.1 s late and 37.9 s early. {SHIFT} The Dutch subtitles (track 9) are out '
+        f"of sync {vs}, up to 37.8 s early. {SHIFT}"]
+    one = lambda lines: h.render(dict(rec, findings=[{"kind": "subtiming", "lines": lines}]), "embed")[0]["description"]
+    assert one(OUT_OF_SYNC[:1]) == f"The **Norwegian subtitles (track 10)** are out of sync {VS.format('**', '**')}, **up to 38.0 s early**. {SHIFT}"
+    assert one([{"code": "check_flash", "track": "s9", "median": 0.25}]) == (   # as 2.27.0, one sentence a line
+        "The **Dutch subtitles (track 9)** flash by too fast to read.\nHalf the lines show for 0.25 s or less.\nSUBTITLES is set to check, so they "
+        "were left as they are.")
+
+
+def test_a_cut_list_keeps_whole_bullets():
+    """A list over 2000 characters keeps its whole bullets, and a line "…" ends it. A bullet that alone runs past the cut
+    is cut at a word, with its bold span closed."""
+    lines = [dict(OUT_OF_SYNC[0], track=f"s{n}") for n in range(2, 30)]
+    (e,) = h.render(decision(tracks=[track(f"s{n}", lang="nor") for n in range(1, 30)], findings=[{"kind": "subtiming", "lines": lines}]), "embed")
+    body = e["description"].split("\n")
+    assert len(e["description"]) <= 2000 and len(body) > 3 and body[-1] == "…", e["description"]
+    assert all(x.startswith("- The **Norwegian subtitles (track ") and x.endswith(SHIFT) and x.count("**") == 6 for x in body[:-1]), body
+    cut = h.clipped(h.markdown(h.per_item([h.bold("early " * 400), "Two."])), 100)
+    assert len(cut) <= 100 and cut.startswith("- **early ") and cut.endswith("early**…") and cut.count("**") == 2, cut
+
+
+@pytest.mark.parametrize("title", ["- Signs", "* Songs", "+ Songs", "# Heading", "## Heading", "-# Small", "> Quote", "1. Intro", "12) Intro"])
+def test_a_title_or_a_file_name_stays_inside_its_bullet(title):
+    """A track title and a sidecar name come from the release. Each stays inside its bullet, so it never starts a list
+    item, a heading or a quote. A line break in a name stays inside its bullet too."""
+    lines = [{"code": "check_flash", "track": "s1", "median": 0.25}, {"code": "check_flash", "track": "s2", "median": 0.25},
+             {"code": "sidecar", "name": f"{title}.srt", "why": "x", "kept": "/k"}, {"code": "sidecar", "name": f"x\n{title}.srt", "why": "x", "kept": "/k"}]
+    rec = decision(tracks=[track("s1", name=title), track("s2", "sdh", name=f"x\n{title}")], findings=[{"kind": "submatch", "lines": lines}])
+    desc = h.render(rec, "embed")[0]["description"]
+    assert [x[:6] for x in desc.split("\n")] == ["- The "] * 4, desc
+    assert desc.count(f"{title}.srt") == 2 and "(track 1, " in desc, desc
+
+
+# (finding, its count of items) of each alert kind that can name two tracks or sidecars or more, see report.per_item()
+TWO_ITEMS = [
+    ({"kind": "submatch", "lines": [{"code": "removed", "track": "s1", "why": "x", "kept": "/k/F.mkv"}, {"code": "layout", "track": "s2"}]}, 2),
+    ({"kind": "subtiming", "lines": OUT_OF_SYNC}, 3),
+    ({"kind": "subtitle", "tracks": [{"track": "s1", "codec": "S_HDMV/PGS", "end": 7200.0, "streams": 6873.9},
+                                     {"track": "s3", "codec": "S_TEXT/ASS", "end": 7300.0, "streams": 6873.9}]}, 2),
+    ({"kind": "sublang", "mismatch": ["subtitle track 1 is tagged English, but its text reads as Romanian",
+                                      "subtitle track 3 is tagged English, but its text reads as Dutch"], "muted": ["s1 x", "s3 x"]}, 2),
+    ({"kind": "unreadable", "container": "AVI", "kept": "/k/F.avi", "tracks": {"s2": {"lang": "per", "sidecar": "F.per.broken-encoding.srt.txt"},
+                                                                               "s3": {"lang": "pol", "sidecar": "F.pol.broken-encoding.srt.txt"}}}, 2),
+    ({"kind": "unreadable", "container": "AVI", "tracks": {"F.es.srt": {"unread": "mkvmerge drops 2 of its cues"}, "F.hr.srt": {"unread": True},
+                                                           "F.1.srt": {"unread": "mkvmerge stops reading F.1.srt at line 7"}}}, 3),
+    ({"kind": "unreadable", "kept": "/k/F.mkv", "tracks": {"F.pl.srt": {"sidecar": "F.pl.broken-encoding.srt.txt"}, "s2": {"lang": "per", "sidecar": "x.txt"}},
+      "repaired": [{"code": "repaired", "tracks": ["s1"], "kept": "/k/F.mkv"}]}, 3),
+    ({"kind": "unreadable", "container": "AVI", "tracks": {"F.es.srt": {"unread": "mkvmerge drops 2 of its cues"}},
+      "remux": {"kind": "unreadable", "tracks": {"s2": {"lang": "per", "sidecar": "x.txt"}}}}, 2),
+    (next(f for f, t, *_ in FINDINGS if t == "Track change failed" and f["error"].startswith("read-only")), 3),   # see report.failed_edit()
+    (next(f for f, *_ in FINDINGS if f["kind"] == "edit" and len(f.get("planned") or ()) == 2 and f["error"].startswith("VERIFY")), 2),
+]
+
+
+@pytest.mark.parametrize("f, n", TWO_ITEMS, ids=lambda x: x["kind"] if isinstance(x, dict) else str(x))
+def test_every_alert_kind_of_several_items_lists_them_in_the_same_words(f, n):
+    """Each item is a bullet. The words and their order stay those of 2.27.0, and the decision log has no bullets."""
+    text = h.texts(f, "done", LANGS, marked=True)[0]
+    md, before = h.markdown(text), h.markdown(text.replace(h.ITEM, ""))   # before: the layout of 2.27.0
+    assert sum(x.startswith("- ") for x in md.split("\n")) == n, md
+    assert md.replace("\n- ", " ").removeprefix("- ").split() == before.split(), md
+    assert h.ITEM not in h.texts(f, "done", LANGS)[0] and h.ITEM not in h.alert_line(f, "done", LANGS)
+    if f.get("container"):   # a blank line parts the list from the sentences around it
+        assert md.startswith("Converted the AVI file to MKV.\n") and "\n\n- " in md and "  " not in h.unmarked(text), md
+    if f.get("kept"):
+        assert f"\n\nThe original file is kept at {f['kept']}." in md, md
+
+
+def test_only_the_kinds_of_several_items_hold_items():
+    """A golden of any other kind holds no item, so its embed keeps the layout of 2.27.0."""
+    held = {f["kind"] for f, *_ in FINDINGS if h.ITEM in h.texts(f, "done", LANGS, marked=True)[0]}
+    assert held <= {f["kind"] for f, _ in TWO_ITEMS} and all(h.texts(f, t, LANGS, marked=True)[0].count(h.ITEM) % 2 == 0
+                                                         for f, *_ in FINDINGS for t in h.TENSES)
 
 
 def test_a_change_post_names_no_check_and_no_step(sent, settings):

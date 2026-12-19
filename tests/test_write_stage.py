@@ -18,8 +18,10 @@ import types
 
 import pytest
 
-from test_arr_media_guard import (FLAG_PASS, HEADER_HP, REAL_EXIT, REAL_FLOCK, REF, SHAPES, SILENCE, analyzes, backfill_films, burn, check_listed, claimed,  # noqa: F401
+from test_arr_media_guard import (FLAG_PASS, HEADER_HP, IN_TIME, REAL_EXIT, REAL_FLOCK, REF, SHAPES, SHOW_EPS, SHOWN_SUBS, SILENCE, analyzes, as_sonarr,  # noqa: F401
+                                  backfill_films, burn, check_listed, claimed, lid, tracks,
                                   convertible, decided, english_film, enqueue, env, films, finals, garbled_av, garbled_run, grabbed, hearing, hook,
+                                  japanese_film, unlisted,
                                   japanese_burn, last_decided, late_english_film, layouts, lock_changes, log_lines, mk, mkvs, mp4_import, mp4_named_mkv,
                                   one_alert_film, pool, posted, queue_analysis, radarr_extras, real_convert, real_fork, real_wait, regrabs_counted,
                                   run_worker, silent, sub_probe, sub_time_film, talk, took_out, trace, traced, two_lines, upgrade, verdict,
@@ -27,6 +29,7 @@ from test_arr_media_guard import (FLAG_PASS, HEADER_HP, REAL_EXIT, REAL_FLOCK, R
 
 D = hook.arr_decide
 REAL_RESUB = hook.resub
+REAL_FLAG_EDITS = hook.flag_edits
 TRACKS_LATE = "Tracks sits after the first Cluster, and no SeekHead before it lists it"
 LAYOUT = f"the header layout breaks the Matroska rules: {TRACKS_LATE}"
 LAYOUT_HP = dict(HEADER_HP, issue=[f"{LAYOUT}"], first=False, edit_tail=0, edit_blocked=[], enclosed=None, tail=0)
@@ -89,6 +92,22 @@ def test_a_layout_issue_and_the_flag_edits_take_one_remux(env, monkeypatch):
     assert [r.get("outcome", r["result"]) for r in log_lines(env)][:2] == ["header_repaired", "edited"]   # no "editing" line, as no mkvpropedit ran
     assert D.unapplied(env["files"][env["path"]], edits) == [] and len(rescans(env)) == 1 and rec["header_repair"]["rescan"] == "sent"
     assert analyzes(env) == ["/library/metadata/7101/analyze"]
+
+
+def test_the_plan_after_a_remux_keeps_the_tag_that_sonarrs_file_languages_back(env, monkeypatch, tmp_path):
+    """A Sonarr import whose header repair carries the new tag of an und dub. The plan of the new file tags as the run
+    did, with Sonarr's languages for the file, so no edit takes the tag back."""
+    series = {"id": 5, "title": "Show J", "originalLanguage": {"name": "Japanese"}}
+    as_sonarr(monkeypatch, env, series, SHOW_EPS[:1])
+    record = {"id": 9, "seriesId": 5, "path": env["path"], "languages": [{"id": 3, "name": "Spanish"}, {"id": 8, "name": "Japanese"}]}
+    monkeypatch.setattr(hook, "arr", lambda app, p: {"series/5": series, "episode?episodeFileId=9": SHOW_EPS[:1], "episodefile/9": record}[p])
+    env["probe"] = tracks(("video", "und", None, 1, True, {}), ("audio", "und", None, 2, True, {"audio_channels": 2}),
+                          ("audio", "und", None, 3, False, {"audio_channels": 2}))
+    lid(env, monkeypatch, tmp_path, lambda argv: {"0": "spa", "1": "jpn"}[argv[3]])
+    calls = header_issue(env, monkeypatch)
+    hook.main([])
+    rec = decided(env)
+    assert ["track:=2", "es", "und", D.LANG_EDIT] in calls["repairs"][0][1] and (rec["outcome"], rec["replan_edits"]) == ("edited", 0), rec
 
 
 def test_a_planned_remux_under_the_shared_lock_raises_no_replan(env, monkeypatch):
@@ -162,19 +181,560 @@ def test_an_edit_blocked_tail_writes_nothing(env, monkeypatch):
     assert rec["result"] == f"not edited, as a flag edit would put the 700 bytes past its end inside the Matroska Segment: {JOINED}"
     assert [f["kind"] for f in rec["findings"]] == ["edit"] and rec["after"] == rec["before"]
     assert (rec["header_repair"]["code"], rec["header_repair"]["edit"]) == ("header_repair_skipped", True), rec["header_repair"]
-    assert rec["alerts"][0].endswith("The file still opens, and its default tracks are the Portuguese audio (track 1) and the Portuguese subtitles (track 1)."), rec["alerts"]
+    assert rec["alerts"][0].endswith("A change in place would break the layout of the file, and AMG could not rewrite the file instead. The file "
+                                     "still opens, and its default tracks are the Portuguese audio (track 1) and the Portuguese subtitles "
+                                     "(track 1). The original file was not changed."), rec["alerts"]
+    assert hook.edit_unmade(env["path"]) and not hook.hook_edit_failed(env["path"])   # mkvpropedit never ran, so the refusal keeps its own mark
+
+
+def read_only(path):
+    """Make path a file that the run cannot write. Root may write a file of mode 0444, so a test of it skips as root."""
+    if os.geteuid() == 0:
+        pytest.skip("root may write a file of mode 0444, so the file is not read only")
+    os.chmod(path, 0o444)
 
 
 def test_a_read_only_file_gets_no_edits_in_the_remux(env, monkeypatch):
-    """The remux still repairs the header, as before. The edits stay off the file, so its outcome stays read_only."""
-    if os.geteuid() == 0:
-        pytest.skip("root may write a file of mode 0444, so the file is not read only")
+    """The remux still repairs the header, as before. The edits stay off the file, so its outcome stays read_only. The
+    alert names them, and it says nothing of the original, because the remux replaced the file."""
     calls = header_issue(env, monkeypatch)
-    os.chmod(env["path"], 0o444)
+    read_only(env["path"])
     hook.main([])
     rec = decided(env)
     assert calls["repairs"] == [(True, [])] and env["mkvpropedit"] == [] and rec["outcome"] == "read_only", rec
     assert rec["reasons"][0] == "header_repaired" and rec["edits"] and rec["replan_edits"] == len(rec["edits"])
+    assert rec["alerts"] == [READ_ONLY_EDITS.removesuffix(" The original file was not changed.")] and rec["alert_result"] == ["sent"], rec
+
+
+READ_ONLY_EDITS = ("edit: Couldn't turn the default flag on for the English audio (track 2), and off for the Portuguese audio (track 1) and "
+                   "the Portuguese subtitles (track 1). The file is read-only for AMG. The original file was not changed.")
+
+
+def test_a_read_only_file_posts_the_edits_it_could_not_make_once(env):
+    """Tester 2026-12-19: a file that the AMG user cannot write got none of its planned edits, and no alert said so. The
+    import now posts one alert that names each edit. An import of the same file posts it no second time."""
+    read_only(env["path"])
+    hook.main([])
+    hook.main([])
+    env["files"][env["path"]]["tracks"][3]["properties"]["default_track"] = False   # the subtitles are off now, so the plan has one edit less
+    hook.main([])
+    first, second, third = [r for r in log_lines(env) if "schema" in r]
+    assert (first["outcome"], first["alerts"], first["alert_result"]) == ("read_only", [READ_ONLY_EDITS], ["sent"]), first
+    assert (second["outcome"], second["alert_result"], env["mkvpropedit"]) == ("read_only", ["already sent"], []), second
+    assert (third["outcome"], len(third["edits"]), third["alert_result"]) == ("read_only", 2, ["sent"]), third
+    assert [t for t, _ in posted(env)] == ["Track flag change failed"] * 2, posted(env)
+
+
+def test_a_hard_linked_file_stays_silent(env):
+    """Owner 2026-12-19: a hard-linked file keeps its flags with no alert, as before."""
+    os.link(env["path"], env["path"] + ".download")
+    hook.main([])
+    rec = decided(env)
+    assert (rec["outcome"], rec["findings"], posted(env), env["mkvpropedit"]) == ("hardlinked", [], [], []), rec
+
+
+def sub_check_film(env, monkeypatch):
+    """An English film whose subtitles match and play by default, so the flags need one edit, for a --sub-check backfill."""
+    english_film(env, ("eng", True, {}))
+    hearing(env, monkeypatch, {"s1": talk.cues(talk.RIGHT)})
+    env["movies"]["movie"] = [dict(env["movies"]["movie/7"], id=7, movieFile={"id": 11, "path": env["path"]})]
+    monkeypatch.setattr(hook.os, "nice", lambda n: None)
+
+
+def test_a_read_only_file_asks_for_its_edits_until_an_apply_makes_them(env, monkeypatch, capsys):
+    """Owner 2026-12-19: the saved result of a read-only file asks for its edits. So the next --sub-check --apply takes
+    the file again, and once the file is writable it makes the edits, and the file then counts as done."""
+    sub_check_film(env, monkeypatch)
+    read_only(env["path"])
+    hook.main(["--backfill", "radarr", "--sub-check", "--apply"])
+    assert last_decided(env)["outcome"] == "read_only" and env["mkvpropedit"] == [] and not hook.sub_cached(env["path"]), last_decided(env)
+    os.chmod(env["path"], 0o644)
+    hook.main(["--backfill", "radarr", "--sub-check", "--apply"])
+    assert last_decided(env)["outcome"] == "edited" and len(env["mkvpropedit"]) == 1 and hook.sub_cached(env["path"]), last_decided(env)
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--sub-check"])
+    assert '"subtitles_cached": 1' in capsys.readouterr().out
+
+
+def test_a_hard_linked_file_asks_for_no_edit(env, monkeypatch):
+    """A hard link refuses every edit, so its saved result asks for nothing, as before."""
+    sub_check_film(env, monkeypatch)
+    os.link(env["path"], env["path"] + ".download")
+    hook.main(["--backfill", "radarr", "--sub-check", "--apply"])
+    assert last_decided(env)["outcome"] == "hardlinked" and hook.sub_cached(env["path"]), last_decided(env)
+
+
+def test_a_read_only_file_posts_once_beside_the_deep_analysis_and_stays_pending(env, monkeypatch, settings):
+    """The tester's case at SUBTITLES=deep: the import cannot write the file, and its deep analysis keeps the flags. The
+    flag alert posts at the import and never again. The held subtitle alert posts once, from the deep analysis. The
+    deep analysis saves a result that still asks for the edits, so a later --sub-check --apply takes the file."""
+    one_alert_film(env, monkeypatch, settings, "left")
+    env["probe"] = sub_probe(("eng", True, {}), audio=(("eng", True),))   # the subtitles play by default, so the import plans an edit
+    read_only(env["path"])
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert first["outcome"] == "read_only" and dict(zip(first["alert_kinds"], first["alert_result"])) == {"subtiming": hook.HOLD_RESULT, "edit": "sent"}
+    assert deep["flags_kept"] and deep["alert_kinds"] == ["subtiming"] and deep["alert_result"] == ["sent"], deep
+    assert [t for t, _ in posted(env)] == ["Track flag change failed", "Subtitles out of sync"], posted(env)
+    assert not hook.sub_cached(env["path"]) and not hook.sub_cached(env["path"], "deep")
+
+
+def test_a_read_only_file_claims_no_subtitle_turned_off(env, monkeypatch):
+    """The text of a forced subtitle reads as Romanian, so the plan turns its flags off. The file is read-only, so the
+    language alert claims no flag change, and the flag alert names the edits the file did not get."""
+    env["probe"] = copy.deepcopy(SHOWN_SUBS)
+    monkeypatch.setattr(hook, "subtitle_read", lambda path, j, want: {"s1": ("rum", 1.0, "100% rum"), "s3": ("fre", 0.96, "96% fre")})
+    read_only(env["path"])
+    hook.main([])
+    rec = decided(env)
+    assert rec["outcome"] == "read_only" and rec["alert_kinds"] == ["sublang", "edit"] and env["mkvpropedit"] == [], rec
+    assert rec["alerts"][0] == ("sublang: Subtitle track 1 is tagged English, but its text reads as Romanian. Nothing else confirms another "
+                                "language, so the tag was kept."), rec["alerts"]
+    assert rec["alerts"][1] == ("edit: Couldn't turn the default flag off for the English forced subtitles (track 1). Couldn't turn the forced "
+                                "flag off for the English forced subtitles (track 1). Couldn't change the language of the subtitles (track 3) "
+                                "from English to French. The file is read-only for AMG. The original file was not changed."), rec["alerts"]
+
+
+def test_a_read_only_original_converts_and_its_copy_posts_the_edits(env, monkeypatch):
+    """The conversion writes the new file with the mode of the read-only original, so the flag edit of the copy refuses.
+    The alert names the edits, and it says nothing of the original, because the conversion replaced the file."""
+    mp4, mkv = mp4_import(env, monkeypatch)
+    read_only(mp4)
+    hook.main([])
+    rec = decided(env)
+    assert (rec["outcome"], rec["reasons"][0], rec["path"], os.stat(mkv).st_mode & 0o777) == ("read_only", "repacked", mkv, 0o444), rec
+    assert rec["alert_kinds"] == ["edit"] and rec["alert_result"] == ["sent"] and env["mkvpropedit"] == [], rec
+    assert rec["alerts"] == ["edit: Couldn't turn the default flag off for the English subtitles (track 1). The file is read-only for AMG."]
+
+
+def test_a_deep_analysis_that_keeps_the_flags_of_a_writable_file_asks_for_nothing(env, monkeypatch, settings):
+    """The import makes no flag edit here, so the deep analysis keeps flags its decision would change. The file is
+    writable, so its result asks for nothing, as before 2.27.1."""
+    one_alert_film(env, monkeypatch, settings, "left")
+    env["probe"] = sub_probe(("eng", True, {}), audio=(("eng", True),))
+    monkeypatch.setattr(hook, "flag_edits", lambda ctx, d, unmatched: REAL_FLAG_EDITS(ctx, d, unmatched) if ctx.background else [])
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert (first["outcome"], deep["outcome"], env["mkvpropedit"]) == ("no_change", "no_change", []) and deep["flags_kept"], deep
+    assert hook.sub_cached(env["path"], "deep")
+
+
+def test_a_read_only_file_no_app_lists_asks_for_nothing(env, monkeypatch):
+    """No app lists the file, so --sub-time keeps every flag and plans no edit for a later apply. Its result asks for
+    nothing, though the file is read-only."""
+    japanese_film(env, ("eng", True, {}))
+    hearing(env, monkeypatch, {"s1": talk.cues(talk.RIGHT)})
+    unlisted(env, monkeypatch)
+    read_only(env["path"])
+    hook.main(["--sub-time", env["path"], "--apply"])
+    rec = decided(env)
+    assert (rec["outcome"], env["mkvpropedit"]) == ("no_change", []) and rec["flags_kept"].startswith("no app lists the file"), rec
+    assert hook.sub_cached(env["path"], "sub_time")
+
+
+def unmatched_in_deep(env, monkeypatch, settings, level="deep"):
+    """The English subtitles play by default. At SUBTITLES deep the import finds them in time, and the deep analysis
+    finds that they do not match, so it plans to turn them off. At SUBTITLES fix the import finds that itself."""
+    one_alert_film(env, monkeypatch, settings, "left")
+    settings(subtitles=level)
+    env["probe"] = sub_probe(("eng", True, {}), audio=(("eng", True),))
+    other = {"verdict": "mismatch", "why": "the heard words match the cues at 10%, 12% at best", "windows": [], "timing": {"fix": None, "why": "x"}}
+    monkeypatch.setattr(hook, "sub_verdicts", lambda path, j, items, starts=None, line=True, deep=False, streams=None: {
+        k: dict(IN_TIME if line and level == "deep" else other, audio=0, starts=[]) for k in items if k == "s1"})
+
+
+def failing_mkvpropedit(monkeypatch, outcome):
+    """mkvpropedit leaves the file as it is. It fails for edit_failed, and it ends well for verify_failed."""
+    real = hook.subprocess.run
+    done = type("R", (), {"returncode": 2 if outcome == "edit_failed" else 0, "stdout": "", "stderr": "bad"})
+    monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: done() if argv[0] == "mkvpropedit" else real(argv, **kw))
+
+
+def fail_edit(env, monkeypatch, how):
+    """The flag edit of the run leaves the flags on: mkvpropedit fails or changes nothing, see failing_mkvpropedit(), or
+    the file has a second hard link."""
+    if how == "hardlinked":
+        os.link(env["path"], env["path"] + ".download")
+    else:
+        failing_mkvpropedit(monkeypatch, how)
+
+
+def stop_first_edit(monkeypatch):
+    """A stop refuses the first flag edit before mkvpropedit runs, see edit()."""
+    real, calls = hook.no_stop, []
+    monkeypatch.setattr(hook, "no_stop", lambda: calls.append(1) or (real() if len(calls) > 1 else (_ for _ in ()).throw(hook.Stopped("the run was stopped"))))
+
+
+def test_a_deep_analysis_posts_the_flag_edit_a_read_only_file_refused(env, monkeypatch, settings):
+    """The import makes no flag edit. The deep analysis cannot write the file. Its flag alert posts, and its subtitle
+    alert claims no flag change."""
+    unmatched_in_deep(env, monkeypatch, settings)
+    monkeypatch.setattr(hook, "flag_edits", lambda ctx, d, unmatched: REAL_FLAG_EDITS(ctx, d, unmatched) if ctx.background else [])
+    read_only(env["path"])
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert (first["outcome"], first["alert_kinds"]) == ("no_change", []), first
+    assert deep["outcome"] == "read_only" and deep["alert_kinds"] == ["submatch", "edit"] and deep["alert_result"] == ["sent", "sent"], deep
+    assert deep["alerts"][1] == ("edit: Couldn't turn the default flag off for the English subtitles (track 1). The file is read-only for AMG. "
+                                 "The original file was not changed."), deep["alerts"]
+    assert "Turned off" not in deep["alerts"][0], deep["alerts"]
+
+
+@pytest.mark.parametrize("outcome, why", [("edit_failed", "The program that changes the tracks stopped with an error."),
+                                         ("verify_failed", "The edit ran, but the tracks did not change.")])
+def test_a_deep_analysis_posts_its_flag_edit_that_failed(env, monkeypatch, settings, outcome, why):
+    """Owner 2026-12-19: the import makes no flag edit, and the flag edit of the deep analysis fails. Its flag alert
+    posts, as an import's does."""
+    unmatched_in_deep(env, monkeypatch, settings)
+    monkeypatch.setattr(hook, "flag_edits", lambda ctx, d, unmatched: REAL_FLAG_EDITS(ctx, d, unmatched) if ctx.background else [])
+    failing_mkvpropedit(monkeypatch, outcome)
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert (first["outcome"], first["alert_kinds"]) == ("no_change", []), first
+    assert deep["outcome"] == outcome and deep["alert_kinds"] == ["submatch", "edit"] and deep["alert_result"] == ["sent", "sent"], deep
+    assert deep["alerts"][1].startswith(f"edit: Couldn't turn the default flag off for the English subtitles (track 1). {why}"), deep["alerts"]
+    assert "Turned off" not in deep["alerts"][0], deep["alerts"]   # the file still shows the flags on
+
+
+@pytest.mark.parametrize("how", ["edit_failed", "verify_failed", "hardlinked"])
+def test_a_wrong_subtitles_alert_claims_no_flag_the_file_still_shows_on(env, monkeypatch, settings, how):
+    """Owner 2026-12-19: at SUBTITLES fix the import plans to turn off subtitles that do not match. The flag edit fails,
+    or a hard link refuses it, so the alert claims no flag turned off. A hard-linked file posts no flag alert."""
+    unmatched_in_deep(env, monkeypatch, settings, "fix")
+    fail_edit(env, monkeypatch, how)
+    hook.main([])
+    rec = decided(env)
+    assert rec["outcome"] == how and rec["alert_kinds"] == ["submatch"] + ["edit"] * (how != "hardlinked"), rec
+    assert rec["alerts"][0] == ("submatch: The English subtitles (track 1) don't match what's said in the audio. They're still in the file, "
+                                "because KEEP_ORIGINALS_DAYS is 0, and a removal needs a copy of the original."), rec["alerts"]
+
+
+@pytest.mark.parametrize("level", ["check", "fix"])
+@pytest.mark.parametrize("how", ["edit_failed", "verify_failed", "hardlinked"])
+def test_a_language_alert_claims_no_flag_the_file_still_shows_on(env, monkeypatch, settings, level, how):
+    """Owner 2026-12-19: the text of a forced subtitle reads as Romanian, so the plan turns its flags off. The flag edit
+    fails, or a hard link refuses it, so the language alert claims no flag turned off, at SUBTITLES check and fix."""
+    settings(subtitles=level)
+    env["probe"] = copy.deepcopy(SHOWN_SUBS)
+    monkeypatch.setattr(hook, "subtitle_read", lambda path, j, want: {"s1": ("rum", 1.0, "100% rum"), "s3": ("fre", 0.96, "96% fre")})
+    fail_edit(env, monkeypatch, how)
+    hook.main([])
+    rec = decided(env)
+    assert rec["outcome"] == how and rec["alert_kinds"] == ["sublang"] + ["edit"] * (how != "hardlinked"), rec
+    assert rec["alerts"][0] == ("sublang: Subtitle track 1 is tagged English, but its text reads as Romanian. Nothing else confirms another "
+                                "language, so the tag was kept."), rec["alerts"]
+
+
+@pytest.mark.parametrize("kind", ["sublang", "submatch"])
+def test_a_failed_flag_edit_that_still_turned_the_flags_off_says_so(env, monkeypatch, settings, kind):
+    """mkvpropedit exits 2 after it wrote the flags, see test_a_failed_mkvpropedit_still_records_the_flags_it_left. The
+    file shows them off, so the language alert and the wrong subtitles alert say they were turned off."""
+    if kind == "sublang":
+        env["probe"] = copy.deepcopy(SHOWN_SUBS)
+        monkeypatch.setattr(hook, "subtitle_read", lambda path, j, want: {"s1": ("rum", 1.0, "100% rum"), "s3": ("fre", 0.96, "96% fre")})
+    else:
+        unmatched_in_deep(env, monkeypatch, settings, "fix")
+    real = hook.subprocess.run
+    monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: (real(argv, **kw), type("R", (), {"returncode": 2, "stdout": "", "stderr": "bad"})())[1]
+                        if argv[0] == "mkvpropedit" else real(argv, **kw))
+    hook.main([])
+    rec = decided(env)
+    said = "Turned off its default and forced flags." if kind == "sublang" else "Turned off their default and forced flags."
+    assert rec["outcome"] == "edit_failed" and rec["alert_kinds"][0] == kind and rec["alerts"][0].endswith(said), rec["alerts"]
+
+
+def test_an_alert_counts_a_flag_turned_off_only_when_the_file_shows_it_off():
+    """shown_off() after a failed flag edit: a track counts with neither flag on, by its selector. A dry run plans the
+    flags, and an edit that landed turned them off, so every track counts there."""
+    rec = {"outcome": "edit_failed", "before": [], "after": [{"sel": "a", "default": 0, "forced": 1}, {"sel": "b", "default": 0, "forced": 0},
+                                                             {"sel": "c", "default": 1, "forced": 0}]}
+    sels = {"s1": "a", "s2": "b", "s3": "c", "s4": "gone"}
+    assert hook.shown_off(types.SimpleNamespace(apply=True, rec=rec), sels) == {"s2"}
+    assert hook.shown_off(types.SimpleNamespace(apply=False, rec=rec), sels) == set(sels)
+    assert hook.shown_off(types.SimpleNamespace(apply=True, rec=dict(rec, outcome="edited")), sels) == set(sels)
+    assert hook.shown_off(types.SimpleNamespace(apply=True, rec=dict(rec, outcome="read_only", after=None, before=rec["after"])), sels) == {"s2"}
+
+
+@pytest.mark.parametrize("how", ["mkvpropedit", "stopped"])
+def test_a_deep_analysis_after_a_failed_import_edit_asks_for_it(env, monkeypatch, settings, how):
+    """Owner 2026-12-19: the import's flag edit fails, or a stop refuses it before mkvpropedit runs. The deep analysis
+    keeps the flags, so its saved result still asks for the edit, and a later --sub-check --apply takes the file."""
+    one_alert_film(env, monkeypatch, settings, "left")
+    env["probe"] = sub_probe(("eng", True, {}), audio=(("eng", True),))   # the subtitles play by default, so the import plans an edit
+    failing_mkvpropedit(monkeypatch, "edit_failed") if how == "mkvpropedit" else stop_first_edit(monkeypatch)
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert first["outcome"] == "edit_failed" and (deep["outcome"], deep.get("flags_unmade")) == ("no_change", True), (first, deep)
+    assert not hook.sub_cached(env["path"]) and not hook.sub_cached(env["path"], "deep")
+
+
+def test_a_refused_edit_stays_unmade_until_an_edited_line_or_two_weeks(env):
+    """edit() refused the flag edit before mkvpropedit ran, so the edit stays unmade, see checks.edit_unmade(). An
+    edited line of the path drops the mark, and so does its age past KEEP_DECISIONS. A failed mkvpropedit keeps its own
+    mark, see test_an_editing_line_with_no_edited_line_is_a_failed_edit_for_two_weeks."""
+    path = env["path"]
+    rec = hook.refusal({"path": path, "before": []}, "not edited: the run was stopped")
+    assert (rec["outcome"], rec["after"]) == ("edit_failed", []) and hook.edit_unmade(path) and not hook.hook_edit_failed(path)
+    hook.log(dict(source="hook", path=path, result="edited"))
+    assert not hook.edit_unmade(path)
+    hook.store.put(hook.EDIT_REFUSED, path, True, time.time() - hook.store.KEEP_DECISIONS - 60)
+    hook.decision(dict(app="radarr", source="hook", path="/m/x.mkv", result="no change", outcome="no_change"), time.time())
+    assert not hook.edit_unmade(path)
+
+
+def test_a_flag_edit_that_fails_at_the_import_and_again_in_the_deep_analysis_posts_once(env, monkeypatch, settings):
+    """The flag edit of the import fails. Its deep analysis plans to turn the same subtitles off, and that edit fails the
+    same way on the same file. The flag alert posts once, from the import, as the deep analysis names no edit that the
+    saved result asks for already."""
+    unmatched_in_deep(env, monkeypatch, settings)
+    failing_mkvpropedit(monkeypatch, "edit_failed")
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert (first["outcome"], deep["outcome"]) == ("edit_failed", "edit_failed"), (first, deep)
+    assert dict(zip(first["alert_kinds"], first["alert_result"]))["edit"] == "sent", first
+    assert "edit" not in deep["alert_kinds"], deep
+    assert [t for t, _ in posted(env)].count("Track flag change failed") == 1, posted(env)
+
+
+def heard_tag_film(env, monkeypatch, settings):
+    """SUBTITLES deep. The main audio is untagged and heard as English, and the subtitles are off, so the import's only
+    edits are the language tags of the audio. Radarr lists the file, for a --sub-check backfill."""
+    one_alert_film(env, monkeypatch, settings, "left")
+    env["probe"] = sub_probe(("eng", False, {}), audio=(("und", True),))
+    real = hook.lid_run
+    monkeypatch.setattr(hook, "lid_run", lambda path, index, j, expect, timeout, *a, **kw: real(path, index, j, expect, timeout, *a, **kw)
+                        if kw.get("words") or (a[2:3] and a[2]) else {"lang": "eng", "prob": 0.95, "why": None, "cached": False, "took": 1.0})
+    env["movies"]["movie"] = [dict(env["movies"]["movie/7"], id=7, movieFile={"id": 11, "path": env["path"]})]
+    monkeypatch.setattr(hook.os, "nice", lambda n: None)
+
+
+@pytest.mark.parametrize("how", ["read_only", "edit_failed"])
+def test_a_deep_analysis_keeps_asking_for_the_language_tag_the_import_could_not_write(env, monkeypatch, settings, capsys, how):
+    """Review 2026-12-19: the import cannot write the language tag it heard, as the file is read-only or the edit
+    fails. The deep analysis hears no language, so it plans no edit. Its saved result still asks for the tag. So once the
+    file takes edits, a --sub-check --apply writes it."""
+    heard_tag_film(env, monkeypatch, settings)
+    run = hook.subprocess.run
+    read_only(env["path"]) if how == "read_only" else failing_mkvpropedit(monkeypatch, how)
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert first["outcome"] == how and {e[-1] for e in first["edits"]} == {"language", "language-ietf"}, first
+    assert (deep["outcome"], deep.get("flags_kept")) == ("no_change", None), deep
+    assert hook.sub_unmade(env["path"]) == first["edits"] and not hook.sub_cached(env["path"]) and not hook.sub_cached(env["path"], "deep")
+    os.chmod(env["path"], 0o644)
+    monkeypatch.setattr(hook.subprocess, "run", run)
+    capsys.readouterr()
+    hook.main(["--backfill", "radarr", "--sub-check", "--apply"])
+    assert last_decided(env)["outcome"] == "edited" and len(env["mkvpropedit"]) == 1 and "language=en" in env["mkvpropedit"][0], env["mkvpropedit"]
+    assert hook.sub_unmade(env["path"]) == [] and hook.sub_cached(env["path"])
+
+
+def test_a_failed_language_tag_names_the_tag_it_could_not_write(env, monkeypatch, settings):
+    """Owner 2026-12-19: the edit of the heard language tag fails, and mkvpropedit wrote nothing. The alert names the
+    tag, then the cause, and says the original was not changed. No default flag was to change, so it names no default
+    track."""
+    heard_tag_film(env, monkeypatch, settings)
+    failing_mkvpropedit(monkeypatch, "edit_failed")
+    hook.main([])
+    first, _ = two_lines(env)
+    said = dict(zip(first["alert_kinds"], first["alerts"]))
+    assert first["outcome"] == "edit_failed" and dict(zip(first["alert_kinds"], first["alert_result"]))["edit"] == "sent", first
+    assert said["edit"] == ("edit: Couldn't tag the audio (track 1) as English. The program that changes the tracks stopped with an error. "
+                            "The original file was not changed."), said
+    assert edit_posts(env) == ["Track change failed"], posted(env)
+
+
+def test_a_failed_edit_that_landed_asks_for_nothing(env, monkeypatch, settings):
+    """Review 2026-12-19: mkvpropedit exits 2 after it wrote the language tags. The file shows them, so the import names
+    no edit it did not make, and neither its result nor the deep analysis's asks for one."""
+    heard_tag_film(env, monkeypatch, settings)
+    real = hook.subprocess.run
+    monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: (real(argv, **kw), type("R", (), {"returncode": 2, "stdout": "", "stderr": "bad"})())[1]
+                        if argv[0] == "mkvpropedit" else real(argv, **kw))
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert first["outcome"] == "edit_failed" and "edit" not in first["alert_kinds"] and hook.sub_unmade(env["path"]) == [], first
+
+
+def mkvpropedit_writes(monkeypatch, first=False, code=2):
+    """mkvpropedit writes the file, all of its edits or with first only the first, then exits with code."""
+    real = hook.subprocess.run
+    monkeypatch.setattr(hook.subprocess, "run", lambda argv, **kw: (real(argv[:6] if first else argv, **kw),
+                        type("R", (), {"returncode": code, "stdout": "", "stderr": "bad"})())[1] if argv[0] == "mkvpropedit" else real(argv, **kw))
+
+
+@pytest.mark.parametrize("wrote, analyzes", [("all", 1), ("first", 1), ("same stat", 1), ("none", 0)])
+def test_a_failed_edit_that_wrote_the_file_asks_plex_to_analyze_it(env, monkeypatch, wrote, analyzes):
+    """mkvpropedit makes all its edits, or only the first, then exits 2. The file has new flags, so Plex analyzes it.
+    With same stat, the write leaves the stat as it was, as on a file system that keeps whole seconds, and the probe
+    after the edit shows the edits made. A failed edit that wrote nothing asks for no analyze."""
+    if wrote == "none":
+        failing_mkvpropedit(monkeypatch, "edit_failed")
+    else:
+        mkvpropedit_writes(monkeypatch, first=wrote == "first")
+    if wrote == "same stat":
+        real = hook.subprocess.run
+        def run(argv, **kw):
+            st = os.stat(argv[1]) if argv[0] == "mkvpropedit" else None
+            r = real(argv, **kw)
+            if st:
+                os.utime(argv[1], ns=(st.st_atime_ns, st.st_mtime_ns))
+            return r
+        monkeypatch.setattr(hook.subprocess, "run", run)
+    name, pending = hook.queue_job(hook.Event.from_env("radarr").job()), []
+    assert hook.claim(name)
+    hook.run_job(name, pending, claimed=True)
+    rec = [r for r in log_lines(env) if "schema" in r][-1]
+    assert (rec["outcome"], len(rec["edits"]) > 1, rec.get("edit_wrote"), len(pending)) == ("edit_failed", True, analyzes == 1 or None, analyzes), rec
+
+
+def shown_subs(env, monkeypatch):
+    """The text of the forced English subtitles reads as Romanian and of track 3 as French: four edits, the flags of s1
+    first, see test_a_read_only_file_claims_no_subtitle_turned_off."""
+    env["probe"] = copy.deepcopy(SHOWN_SUBS)
+    monkeypatch.setattr(hook, "subtitle_read", lambda path, j, want: {"s1": ("rum", 1.0, "100% rum"), "s3": ("fre", 0.96, "96% fre")})
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["all", "first"])
+def test_a_failed_edit_names_only_the_edits_it_did_not_make(env, monkeypatch, first):
+    """Review 2026-12-19: mkvpropedit exits 2 after it wrote all its edits, or only the first. The alert names only the
+    edits the file does not show, and none when it shows them all. The language alert says the flags were turned off
+    when they were. mkvpropedit wrote the file, so no alert says the original was not changed."""
+    shown_subs(env, monkeypatch)
+    mkvpropedit_writes(monkeypatch, first)
+    hook.main([])
+    rec = decided(env)
+    said = dict(zip(rec["alert_kinds"], rec["alerts"]))
+    assert rec["outcome"] == "edit_failed" and rec["unmade"] == rec["edits"][1:] * first, rec
+    assert said["sublang"].endswith("Turned off its default and forced flags.") != first, said
+    assert said.get("edit") == ("edit: Couldn't turn the forced flag off for the English forced subtitles (track 1). Couldn't change the "
+                                "language of the subtitles (track 3) from English to French. The program that changes the tracks stopped "
+                                "with an error." if first else None), said
+
+
+def test_a_partial_edit_says_it_made_only_some_of_the_changes(env, monkeypatch):
+    """Review 2026-12-19: mkvpropedit makes only the first edit and exits 0, so the second probe shows the rest undone.
+    The alert names the rest and never says the tracks did not change. The result keeps the text of 2.27.0, and the
+    finding says that some edits were made."""
+    shown_subs(env, monkeypatch)
+    mkvpropedit_writes(monkeypatch, first=True, code=0)
+    hook.main([])
+    rec = decided(env)
+    assert (rec["outcome"], rec["result"], rec["unmade"], rec["edit_wrote"]) == \
+        ("verify_failed", "VERIFY FAILED, flags did not change", rec["edits"][1:], True), rec
+    assert next(f for f in rec["findings"] if f["kind"] == "edit")["some"], rec["findings"]
+    assert rec["alerts"][-1] == ("edit: Couldn't turn the forced flag off for the English forced subtitles (track 1). Couldn't change the "
+                                 "language of the subtitles (track 3) from English to French. The edit ran, but it made only some of the "
+                                 "changes."), rec["alerts"]
+
+
+def test_a_partial_verify_failure_that_2_27_0_posted_posts_no_second_time(env, monkeypatch):
+    """Re-review 2026-12-19: 2.27.0 posted a partial verify failure under the reason of "VERIFY FAILED, flags did not
+    change". The same file runs again, with the same partial edit, and its alert posts no second time."""
+    import hashlib
+    shown_subs(env, monkeypatch)
+    mkvpropedit_writes(monkeypatch, first=True, code=0)
+    hook.main([])
+    rec = decided(env)
+    old = hashlib.sha1(json.dumps({"error": "VERIFY FAILED, flags did not change"}, sort_keys=True).encode()).hexdigest()
+    hook.store.put("alert", hashlib.sha1(f"edit|{env['path']}|{rec['size']}".encode()).hexdigest(), old)   # the marker of 2.27.0
+    env["http"].clear()
+    env["probe"] = copy.deepcopy(SHOWN_SUBS)   # the file as it was, so the rerun makes the same partial edit
+    hook.main([])
+    again = [r for r in log_lines(env) if "schema" in r][-1]
+    assert (again["outcome"], dict(zip(again["alert_kinds"], again["alert_result"]))["edit"]) == ("verify_failed", "already sent"), again
+    assert edit_posts(env) == [], posted(env)
+
+
+@pytest.mark.parametrize("code, outcome", [(0, "edited"), (2, "edit_failed")])
+def test_a_deep_analysis_that_makes_the_import_s_edit_asks_for_it_no_more(env, monkeypatch, settings, code, outcome):
+    """Review 2026-12-19: the import's flag edit fails with no write. The deep analysis plans the same edit, and its
+    mkvpropedit makes it, then exits with code. Its result asks for no edit, and it posts no edit alert."""
+    unmatched_in_deep(env, monkeypatch, settings, "fix")
+    settings(subtitles="deep")
+    real, runs = hook.subprocess.run, []
+    def run(argv, **kw):
+        if argv[0] != "mkvpropedit":
+            return real(argv, **kw)
+        runs.append(1)
+        if len(runs) > 1:
+            real(argv, **kw)
+        return type("R", (), {"returncode": 2 if len(runs) == 1 else code, "stdout": "", "stderr": "bad"})()
+    monkeypatch.setattr(hook.subprocess, "run", run)
+    hook.main([])
+    first, (deep,) = two_lines(env)
+    assert (first["outcome"], deep["outcome"], deep["edits"]) == ("edit_failed", outcome, first["edits"]), (first, deep)
+    assert "flags_unmade" not in deep and "edit" not in deep["alert_kinds"] and hook.sub_unmade(env["path"]) == [], deep
+
+
+def test_a_failed_edit_that_2_27_0_posted_posts_no_second_time(env, monkeypatch):
+    """Review 2026-12-19: the reason of a failed edit's marker holds the error alone, as in 2.27.0. So the alert of an
+    edit that failed before the upgrade posts no second time. The reason of a read-only file adds its edits."""
+    failing_mkvpropedit(monkeypatch, "edit_failed")
+    hook.main([])
+    rec = decided(env)
+    f = next(x for x in rec["findings"] if x["kind"] == "edit")
+    assert hook.reason(f, rec) == json.dumps({"error": f["error"]}, sort_keys=True), hook.reason(f, rec)   # the reason of 2.27.0
+    read_only = dict(f, error="read-only, not edited")
+    assert json.loads(hook.reason(read_only, rec)) == {"error": "read-only, not edited", "planned": f["planned"]}
+    hook.main([])
+    again = [r for r in log_lines(env) if "schema" in r][-1]
+    assert dict(zip(again["alert_kinds"], again["alert_result"]))["edit"] == "already sent", again
+    assert edit_posts(env) == ["Track flag change failed"], posted(env)
+
+
+def commentary_film(env, monkeypatch, settings, deep_only=False):
+    """The English subtitles play by default and do not match, and the second audio track is a commentary with no
+    commentary flag. The import plans both flags. With deep_only, the import plans only the commentary flag, and only
+    the deep analysis finds that the subtitles do not match."""
+    unmatched_in_deep(env, monkeypatch, settings)
+    if deep_only:
+        monkeypatch.setattr(hook, "flag_edits", lambda ctx, d, unmatched: REAL_FLAG_EDITS(ctx, d, unmatched) if ctx.background else
+                            [e for e in d["edits"] if e[-1] == "flag-commentary"])
+    else:
+        monkeypatch.setattr(hook, "sub_verdicts", lambda path, j, items, starts=None, line=True, deep=False, streams=None: {
+            k: dict(IN_TIME, verdict="mismatch", why="the heard words match the cues at 10%, 12% at best", audio=0, starts=[]) for k in items if k == "s1"})
+    env["probe"] = sub_probe(("eng", True, {}), audio=(("eng", True), ("eng", False)))
+    env["probe"]["tracks"][2]["properties"]["track_name"] = "Director's Commentary"
+
+
+def edit_posts(env):
+    return [t for t, _ in posted(env) if t.startswith("Track")]
+
+
+def test_a_read_only_file_posts_its_edits_once_over_imports_deep_analyses_and_checks(env, monkeypatch, settings):
+    """Review 2026-12-19: the import of a read-only file plans two flags, and its deep analysis plans one of them. The
+    deep analysis posts no flag alert, so the import's alert keeps its reason. A second import and a --check --apply of
+    the file, still read-only, post it no second time."""
+    commentary_film(env, monkeypatch, settings)
+    read_only(env["path"])
+    hook.main([])
+    hook.main([])
+    hook.main(["--check", env["path"], "--apply"])
+    runs = [r for r in log_lines(env) if "schema" in r]
+    first, deep = runs[0], runs[1]
+    assert (first["outcome"], len(first["edits"]), deep["outcome"], deep["edits"]) == ("read_only", 2, "read_only", first["edits"][:1]), runs
+    assert [(r["source"], dict(zip(r["alert_kinds"], r["alert_result"])).get("edit")) for r in runs] == [
+        ("hook", "sent"), ("deep_analysis", None), ("hook", "already sent"), ("deep_analysis", None), ("check", "already sent"), ("check", None)]
+    assert edit_posts(env) == ["Track flag change failed"], posted(env)
+
+
+def test_a_deep_analysis_names_only_the_new_edits_a_read_only_file_refused(env, monkeypatch, settings):
+    """The import refuses the commentary flag, and only the deep analysis finds that the subtitles do not match. Its flag
+    alert names only their flag, under a marker of its own. So the next import and its deep analysis post neither."""
+    commentary_film(env, monkeypatch, settings, deep_only=True)
+    read_only(env["path"])
+    hook.main([])
+    hook.main([])
+    first, deep, again, deep_again = [r for r in log_lines(env) if "schema" in r]
+    assert [e[-1] for e in first["edits"]] == ["flag-commentary"] and deep["edits"] == [[deep["edits"][0][0], 0, 1]], (first, deep)
+    edit = next(f for f in deep["findings"] if f["kind"] == "edit")
+    assert (edit["planned"], edit["mark"]) == (deep["edits"], "edit_new"), edit
+    assert deep["alerts"][-1] == ("edit: Couldn't turn the default flag off for the English subtitles (track 1). The file is read-only for "
+                                  "AMG. The original file was not changed."), deep["alerts"]
+    assert [dict(zip(r["alert_kinds"], r["alert_result"])).get("edit") for r in (first, deep, again, deep_again)] == \
+        ["sent", "sent", "already sent", "already sent"]
+    assert len(edit_posts(env)) == 2 and sorted(hook.sub_unmade(env["path"])) == sorted(first["edits"] + deep["edits"])
 
 
 def test_a_hardlinked_file_is_neither_remuxed_nor_edited(env, monkeypatch):
@@ -588,9 +1148,21 @@ def test_flag_hearing_keeps_the_tracks_the_remux_takes_out_unmatched(monkeypatch
     monkeypatch.setattr(D, "decide", lambda *a, **k: got.append(set(a[7]) if len(a) > 7 else None) or real(*a, **k))
     ctx = types.SimpleNamespace(content_lang="eng", flag_hear={"a1"}, rec={}, d=real(j, "English"), sync={"s1": {"verdict": "match", "audio": 0}},
                                 got={}, checked={}, j=j, shared=False, original="English", kids=False, release="", heard={}, spoken=None,
-                                wrong={}, unmatched={"s1"}, strip={"s2": "pol"}, known=set(), said=set(), read={})
+                                wrong={}, unmatched={"s1"}, strip={"s2": "pol"}, known=set(), said=set(), read={}, app_langs=set())
     hook.flag_hearing(ctx)
     assert ctx.rec["flag_matched"] == {"a1": "eng"} and got == [{"s1", "s2"}], (ctx.rec, got)
+
+
+def test_flag_hearing_tags_again_with_the_apps_file_languages(monkeypatch):
+    """flag_hearing() tags again as languages() did. An und dub heard as Spanish keeps the es that Sonarr's list backs,
+    while a2 is heard for its Original language flag."""
+    j = sub_probe(audio=(("und", True), ("jpn", False)))
+    monkeypatch.setattr(hook, "hear", lambda path, j, d, original, only=None: ({p: "jpn" for p in only}, {}))
+    ctx = types.SimpleNamespace(content_lang="jpn", flag_hear={"a2"}, rec={}, d=D.decide(j, "Japanese", heard={"a1": "spa"}), sync={}, got={"a1": "spa"},
+                                checked={}, j=j, shared=False, original="Japanese", kids=False, release="", heard={"a1": "spa"}, spoken=None, wrong={},
+                                unmatched=set(), strip={}, known={"jpn"}, said=set(), read={}, app_langs={"jpn", "spa"}, path="/x.mkv")
+    hook.flag_hearing(ctx)
+    assert ctx.checked == {"a2": "jpn"} and ctx.tags["set"] == {"a1": "spa"}, ctx.tags
 
 
 def test_unedited_takes_back_both_language_tags():
@@ -1354,10 +1926,14 @@ def test_a_time_limit_after_the_header_repair_of_the_run_keeps_the_repair_on_the
     assert len(calls["repairs"]) == 1 and len(ends) == 1 and ends[0] is not None, (calls, ends)
 
 
-def test_an_error_after_the_flag_edit_of_the_run_keeps_the_edit_on_the_line(env, monkeypatch):
+@pytest.mark.parametrize("failed", [False, True])
+def test_an_error_after_the_flag_edit_of_the_run_keeps_the_edit_on_the_line(env, monkeypatch, failed):
     """The run edits the flags, and an error ends it at the start of after_edit(). The line keeps the edit as
     edit_result, so Plex analyzes the file. The reason codes stay those of the writes that replaced the file, so they
-    hold no "edited"."""
+    hold no "edited". With failed, mkvpropedit exits 2 after it wrote the file. The line keeps that it wrote, so Plex
+    analyzes the file too."""
+    if failed:
+        mkvpropedit_writes(monkeypatch)
     steps = list(hook.STEPS)
     i = steps.index(hook.after_edit)
     def after_edit(ctx):
@@ -1369,7 +1945,8 @@ def test_an_error_after_the_flag_edit_of_the_run_keeps_the_edit_on_the_line(env,
     assert hook.claim(name)
     hook.run_job(name, pending, claimed=True)
     rec = [r for r in log_lines(env) if "schema" in r][-1]
-    assert (rec["outcome"], rec["result"], rec["edit_result"]) == ("error", "error: RuntimeError: made-up error", "edited"), rec
+    assert (rec["outcome"], rec["result"], rec.get("edit_result"), rec.get("edit_wrote")) == \
+        ("error", "error: RuntimeError: made-up error", None if failed else "edited", True if failed else None), rec
     assert (rec.get("reasons"), bool(rec["edits"]), hook.changed(rec), len(pending)) == (None, True, True, 1), rec
 
 

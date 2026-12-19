@@ -89,9 +89,10 @@ def still_off(o):
 
 def steps(o):
     """Whether outcome o leaves lines off by different amounts in different parts of the file: its stretches still off
-    sit over subsync.TOLERANCE apart, or the word check or a reference heard different offsets."""
-    lates = [x["late"] for x in o["off"]]
-    return still_off(o) and (bool((o.get("seen") or {}).get("offsets")) or len(lates) > 1 and max(lates) - min(lates) > subsync.TOLERANCE)
+    sit over subsync.TOLERANCE apart, or the word check or a reference heard different offsets. Stretches that the word
+    check words as one offset, "unfixed" in "seen", are no steps, see window_words()."""
+    lates, seen = [x["late"] for x in o["off"]], o.get("seen") or {}
+    return still_off(o) and (bool(seen.get("offsets")) or "unfixed" not in seen and len(lates) > 1 and max(lates) - min(lates) > subsync.TOLERANCE)
 
 
 def outcome(state, fix=None, moved=0, written=None, off=(), checked=True, why="", seen=None, live=None):
@@ -151,19 +152,33 @@ def window_late(at, late, starts, fix):
     return snap(c, starts), round(late + (subsync.moved(c * 1000, fix) / 1000 if fix else c) - c, 2)
 
 
+def sure(t):
+    """The fit of the word check's timing t that the judge reads. When the fit marked unsure windows, see
+    subsync.unsure_window(), it is the fit of the other windows, which subsync.timing() keeps in "unsure"."""
+    return (t.get("unsure") or {}).get("timing") or t
+
+
 def window_outcome(r, starts, fix):
     """(the stretches still off, whether any window judged the times, why, the late of each window after the plan) of a
     subtitle the word check read, after the plan's fix. r is its sync entry and starts its sorted cue starts. A window
-    of subsync.MIN_WORDS heard words or more judges its lines, and one subsync.ALERT or more off is a stretch."""
-    off, lates = [], []
+    of subsync.MIN_WORDS heard words or more judges its lines, and one subsync.ALERT or more off is a stretch. An unsure
+    window judges nothing, as its heard words and its cue starts disagree on whether it sits off. A subtitle whose
+    word-check fit is in time has no stretch, as whole_outcome() takes that fit too, see sure(). The fit takes windows
+    within subsync.TOLERANCE of their middle as one shift, and a shift under subsync.MIN_SHIFT is in time, see
+    subsync.fit(). So one window can sit ALERT off in a subtitle in time."""
+    off, lates, t = [], [], r.get("timing") or {}
+    unsure = (t.get("unsure") or {}).get("at") or []
     for w in sorted(r.get("windows") or (), key=lambda w: w["at"]) if r.get("verdict") == "match" else ():   # in time order, as the alert names them
-        if w.get("late") is None or w["words"] < subsync.MIN_WORDS:
+        if w.get("late") is None or w["words"] < subsync.MIN_WORDS or w["at"] in unsure:
             continue
         _, late = window_late(w["at"] + w.get("secs", subsync.WINDOW) / 2, w["late"], starts, fix)
         lates.append(late)
         if abs(late) >= subsync.ALERT:
             off.append({"at": w["at"], "to": round(w["at"] + w.get("secs", subsync.WINDOW), 1), "lines": None, "late": late, "clock": "window"})
     why = "; ".join(f'{x["clock"]} {x["late"]:+.2f} s at {x["at"]:.0f} s' for x in off) or ("no evidence sits off after the plan" if lates else "no window judged")
+    why += "".join(f", without the unsure window at {a:.0f} s" for a in unsure)
+    if off and sure(t).get("why") == "in time":
+        off, why = [], f"the word check's fit is in time, with {why}"
     return off, bool(lates), why, lates
 
 
@@ -216,16 +231,17 @@ def whole_outcome(e, t, plan, dur):
     """The outcome of a subtitle that the whole-file timing e judged, see subtitles.sub_whole(), with the timing t of
     sync and plan, the plan's fix, moved lines and written. Its judge reads the stretches still off where the moves
     put the lines, see align.judged(), or where they sit when no move took effect. A track the timing did not judge
-    alerts with what the word check found, a fix no check confirmed or an offset none fixed, see off_facts()."""
+    alerts with what the word check's fit found, see sure(): a fix no check confirmed or an offset none fixed, see
+    off_facts()."""
     done = took(plan)
     clock = "live" if e["live"] else "whole"
     off = whole_stretches(e, e["judge"]["off"] if done else e["before"], clock)
-    checked, seen = e["judge"]["judged"], None
-    if not checked and (t.get("unconfirmed") or t.get("unfixed") is not None or t.get("piecewise")):   # the word check's own finding
-        steps = bool(t.get("piecewise")) and len(t.get("offsets") or ()) > 1
-        late = max(t["offsets"], key=abs) if steps else t["unfixed"] if t.get("unfixed") is not None else t["unconfirmed"]["offset"]
+    checked, seen, w = e["judge"]["judged"], None, sure(t)
+    if not checked and (w.get("unconfirmed") or w.get("unfixed") is not None or w.get("piecewise")):   # the word check's own finding
+        steps = bool(w.get("piecewise")) and len(w.get("offsets") or ()) > 1
+        late = max(w["offsets"], key=abs) if steps else w["unfixed"] if w.get("unfixed") is not None else w["unconfirmed"]["offset"]
         off = [{"at": 0.0, "to": round(dur, 1), "lines": None, "late": round(late or subsync.ALERT, 2), "clock": "window"}]
-        seen = {**({"offsets": t["offsets"]} if steps else {"unfixed": t["unfixed"]} if t.get("unfixed") is not None else {}),
+        seen = {**({"offsets": w["offsets"]} if steps else {"unfixed": w["unfixed"]} if w.get("unfixed") is not None else {}),
                 **{x: t[x] for x in ("unconfirmed", "unheard") if t.get(x)}}
     state = ("partly fixed" if off else "fixed") if done else "off" if off else "in time" if checked else "unknown"
     return outcome(state, **plan, off=off, checked=checked or bool(off), seen=seen, why=t.get("why") or "",
@@ -302,11 +318,13 @@ def outcomes(rec, sync, starts, flags_off=True):
 def window_words(off, lates, t):
     """The facts that word the stretches off as the word check heard them, when a word-check window sits off. lates are
     the late of each word-check window after the plan, as window_outcome() gives them, and t the timing. Lates that
-    differ are "offsets", and one late for every window is "unfixed". "unconfirmed" holds a fix the plan refused, and
-    "unheard" says the whole-file timing judged nothing."""
+    differ are "offsets", and one late for every window is "unfixed". A plain shift that subsync.timing() refused,
+    "refused" at rate 1/1, is "unfixed" too, as its fit took the windows as one shift. A refused ratio keeps "offsets".
+    "unconfirmed" holds a fix the plan refused, and "unheard" says the whole-file timing judged nothing."""
     if not any(x["clock"] == "window" for x in off):
         return None
-    words = {"offsets": lates} if max(lates) - min(lates) > subsync.TOLERANCE else {"unfixed": round(statistics.median(lates), 2)}
+    one = max(lates) - min(lates) <= subsync.TOLERANCE or (t.get("refused") or {}).get("rate") == "1/1"
+    words = {"unfixed": round(statistics.median(lates), 2)} if one else {"offsets": lates}
     return {**words, **{x: t[x] for x in ("unconfirmed", "unheard") if t.get(x)}}
 
 

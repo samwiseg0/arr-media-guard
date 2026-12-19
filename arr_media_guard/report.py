@@ -21,6 +21,7 @@ SPAN = re.compile(f"{L}([^{M}]*){M}([^{R}]*){R}|{MARKDOWN.pattern}")   # a link 
 # a bold span or a link span, which never breaks, or the space after a sentence
 SENTENCE_END = re.compile(f"{B}[^{E}]*{E}|{L}[^{R}]*{R}|(?<=[.!?])[ \n]+(?=[A-Z\"{B}{L}])")
 GLUE = "\x04"   # a space after a full stop inside a fact, as in the name "Robo Vs. Dr. Bolt". markdown() never breaks a line there.
+ITEM = "\x01"   # the start and the end of the sentences of one item of an alert, see per_item()
 
 
 def tense_of(rec):
@@ -39,8 +40,8 @@ def bold(s):
 
 
 def unmarked(text):
-    """The text of a template for the decision log, the CLI and Loki: no bold."""
-    return text.replace(B, "").replace(E, "").replace(GLUE, " ")
+    """The text of a template for the decision log, the CLI and Loki: no bold and no bullets."""
+    return text.replace(B, "").replace(E, "").replace(GLUE, " ").replace(ITEM, "")
 
 
 def glued(v):
@@ -82,11 +83,28 @@ def escaped(text):
     return SPAN.sub(lambda m: "\\" + m[3] if m[3] else f"[{m[1]}]({m[2]})", text)
 
 
+def per_item(xs):
+    """The texts xs as one text. Each text holds the sentences of one item of an alert. An item is a track, a sidecar,
+    or the tracks or sidecars that one sentence names together. markdown() shows each item as a bullet when there are
+    two or more."""
+    return " ".join(f"{ITEM}{x}{ITEM}" for x in xs)
+
+
 def markdown(text):
     """The text of a template for a Discord embed, see logs.embed(). Every markdown character is escaped, and each bold
-    span is in **. A text of more than two sentences gets one sentence a line."""
-    lines = SENTENCE_END.sub(lambda m: m[0] if m[0][0] in (B, L) else "\n", text)
-    text = lines if lines.count("\n") > 1 else text
+    span is in **. A text of two items or more, see per_item(), gets one bullet ("- ") an item, with all the sentences
+    of the item on its line. Its other sentences get one a line. A blank line parts them from a list, because in
+    markdown a line right after a list item continues that item. Any other text of more than two sentences gets one
+    sentence a line."""
+    split = lambda s: SENTENCE_END.sub(lambda m: m[0] if m[0][0] in (B, L) else "\n", s)
+    parts = text.split(ITEM)   # the items are at the odd places
+    if len(parts) < 5:
+        lines = split("".join(parts))
+        text = lines if lines.count("\n") > 1 else "".join(parts)
+    else:
+        rows = [(i % 2, "- " + p.replace("\n", " ") if i % 2 else split(p).strip()) for i, p in enumerate(parts)]
+        rows = [r for r in rows if r[1]]
+        text = rows[0][1] + "".join(("\n" if a == b else "\n\n") + s for (a, _), (b, s) in zip(rows, rows[1:]))
     return escaped(text).replace(B, "**").replace(E, "**").replace(GLUE, " ")
 
 
@@ -269,9 +287,10 @@ def default_track(x, langs=None):
 
 
 def after(f):
-    """The file after a failed flag edit: does it still open, and which tracks play by default now."""
+    """The file after a failed flag edit: does it still open, and which tracks play by default now. The error of the
+    probe stays in the decision line."""
     if f.get("unread"):
-        return f'The file no longer opens. {cap(f["unread"][:120])}'
+        return "The file no longer opens."
     if f.get("on") is None:
         return ""
     on = and_list(default_track(x, f.get("langs")) for x in f["on"])
@@ -325,7 +344,8 @@ def unreadable_finding(tracks, kept=None, container=None, mark=None, remux=None)
 def unreadable(f, t, of="original"):
     """The subtitle tracks a conversion to MKV removed because their text is not UTF-8, see convert.broken_tracks(), or
     a subtitle remux removed because their text is garbled, see subtitles.garbled_tracks(), and the file beside the
-    video that holds the bytes of each. A track goes by its number in the original file. A garbled sidecar goes by its
+    video that holds the bytes of each. A track goes by its number in the original file. A track with "encoding" holds
+    bytes that are not UTF-8, so it shows BROKEN_BYTES. A garbled sidecar goes by its
     name and the name it was renamed to, see subtitles.broken_side(). A sidecar with "unread" goes by its name, and it
     stayed beside the file as it is, see convert.convert(). The decision line names why mkvmerge misreads it. Several
     such sidecars share their two sentences, and then a sentence per reason names them. The repairs of the same run
@@ -334,8 +354,9 @@ def unreadable(f, t, of="original"):
     converted file, as a sidecar the conversion added."""
     tracks, places = sorted((p for p in f["tracks"] if re.fullmatch(r"s\d+", p)), key=lambda p: int(p[1:])), f.get("places") or {}
     num = lambda p: f"{places[p][1:]} of the original file" if p in places else f"{p[1:]} of the {of} file"
-    told = [f'{cap(track_name(p, f["tracks"][p]["lang"], num(p), f["tracks"][p]))} can\'t be read as text, so they were '
-            f'removed and saved beside the file as {bold(os.path.basename(f["tracks"][p]["sidecar"]))}.' for p in tracks]
+    gone = lambda x: f"{BROKEN_BYTES}. They were removed" if x.get("encoding") else "can't be read as text, so they were removed"
+    told = [per_item(f'{cap(track_name(p, f["tracks"][p]["lang"], num(p), f["tracks"][p]))} {gone(f["tracks"][p])} and saved beside the file as '
+                     f'{bold(os.path.basename(f["tracks"][p]["sidecar"]))}.' for p in tracks)]
     line = decide.stop_line   # where mkvmerge stops reading the file, see decide.srt_read()
     stop = lambda why: f"mkvmerge stops reading the file at line {line(why)}, so the MKV would lose every line after it"
     left = lambda why: ((f"can't go into the MKV as they are, because {stop(why)}." if line(why) else decide.KEPT_OUT[decide.kept_out(why)][1])
@@ -345,17 +366,18 @@ def unreadable(f, t, of="original"):
     if len(unread) > 1:
         told += [f"The subtitles in {len(unread)} files can't go into the MKV as they are. The conversion to MKV left them out, and the files were "
                  "left beside the video as they are."]
-        told += [f"For {bold(n)}, {stop(why)}." for n, why in unread if line(why)]
+        told += [per_item(f"For {bold(n)}, {stop(why)}." for n, why in unread if line(why))]
         for key, (_, _, many) in decide.KEPT_OUT.items():
             names = [bold(n) for n, why in unread if decide.kept_out(why) == key and not line(why)]
-            told += [many(and_list(names), len(names))] if names else []
+            told += [per_item([many(and_list(names), len(names))])] if names else []
     else:
-        told += [f'{cap(sub_name(n, {}))} {left(why)}' for n, why in unread]
-    told += [f'{cap(sub_name(n, {}))} can\'t be read as text, so the file was renamed to {bold(x["sidecar"])}.' for n, x in rest if not x.get("unread")]
-    told += [sub_line(dict(x, kept=None) if x.get("kept") == f.get("kept") else x, t, f.get("langs")) for x in f.get("repaired") or []]
+        told += [per_item(f'{cap(sub_name(n, {}))} {left(why)}' for n, why in unread)]
+    told += [per_item(f'{cap(sub_name(n, {}))} can\'t be read as text, so the file was renamed to {bold(x["sidecar"])}.' for n, x in rest
+                      if not x.get("unread"))]
+    told += [per_item(sub_line(dict(x, kept=None) if x.get("kept") == f.get("kept") else x, t, f.get("langs")) for x in f.get("repaired") or [])]
     head = [f'Converted the {f["container"]} file to MKV.'] if f.get("container") else []
     after = [unreadable(dict(f["remux"], langs=f.get("langs")), t, "converted")] if f.get("remux") else []
-    return " ".join(head + told + ([f'The {of} file is kept at {f["kept"]}.'] if f.get("kept") else []) + after)
+    return " ".join(filter(None, head + told + ([f'The {of} file is kept at {f["kept"]}.'] if f.get("kept") else []) + after))   # an empty per_item() adds no space
 
 
 def damage(f, t):
@@ -377,14 +399,14 @@ def overrun(f, t):
     """The subtitles of another format than SubRip that run past the end, see checks.header_probe(). A codec that
     CODEC_NAMES lacks is "a format"."""
     fmt = lambda c: f"{CODEC_NAMES[c]} format, which" if c in CODEC_NAMES else "a format that"
-    return " ".join(f'{cap(sub_name(x["track"], f["langs"]))} keep going until {bold(content.hms(x["end"]))}, but the video and audio end at '
+    return per_item(f'{cap(sub_name(x["track"], f["langs"]))} keep going until {bold(content.hms(x["end"]))}, but the video and audio end at '
                     f'{content.hms(x["streams"])}. They\'re in {fmt(x["codec"])} can\'t be trimmed automatically, so they were left as they '
                     "are." for x in f["tracks"])
 
 
 def sublang(f, t):
     n, muted = len(f["mismatch"]), len(f["muted"])
-    return (f'{sentences(f["mismatch"])} Nothing else confirms another language, so the tag{"s were" if n > 1 else " was"} kept.'
+    return (f'{per_item(f"{cap(x)}." for x in f["mismatch"])} Nothing else confirms another language, so the tag{"s were" if n > 1 else " was"} kept.'
             + ("" if not muted else f' Turned off {"their" if muted > 1 else "its"} default and forced flags.'))
 
 
@@ -413,7 +435,7 @@ def burned(f, t):
         return f'{head} {"BURNED_IN is set to check" if f.get("check") else "The file isn't MKV"}, so {tracks} stay on.'
     if edit == "edited":
         return f"{head} Turned off the default and forced flags of {tracks}."
-    why = {"hardlinked": "the file has another hard link, such as the download client's copy", "read_only": "the file is read-only"}
+    why = {"hardlinked": "the file has another hard link, such as the download client's copy", "read_only": "the file is read-only for AMG"}
     failed = f"{head} Couldn't turn off {tracks}" + (f", because {why[edit]}." if edit in why else ".")
     return f"{failed} {after(f)}".rstrip() if f.get("changed") else f"{failed} The original file was not changed."
 
@@ -439,8 +461,16 @@ def wrong_language(f):
     return " ".join(out)
 
 
-# The plain words of an edit result that a failed flag edit names, see process.edit()
-EDIT_ERRORS = {"VERIFY FAILED, flags did not change": "the edit ran, but the flags did not change"}
+# The cause of a failed flag edit in plain words, by the start of its result, see process.edit(). The result stays in
+# the decision line.
+EDIT_ERRORS = {"read-only": "The file is read-only for AMG.",
+               "VERIFY FAILED": "The edit ran, but the tracks did not change.",
+               "mkvpropedit failed": "The program that changes the tracks stopped with an error.",
+               "not edited, as": "A change in place would break the layout of the file, and AMG could not rewrite the file instead.",
+               "not edited:": "The run was stopped before the change."}
+# The cause of a verify failure whose second probe shows some of its edits made ("some" of the finding). Its error
+# stays that of 2.27.0, so the reason of its marker stays too, see reason().
+SOME_MADE = "The edit ran, but it made only some of the changes."
 # Per finding code: the alert title and the text. A fault with an action takes its title from FAULT_TITLES instead.
 FINDINGS = {
     "language": ("Wrong audio language", lambda f, t: wrong_language(f)),
@@ -461,11 +491,10 @@ FINDINGS = {
                                                        "frame times plays it right. Nothing was changed."),
     "subtitle": ("Subtitles run past the end", overrun),
     "sublang": ("Subtitle language may be wrong", sublang),
-    "edit": ("Track flag change failed", lambda f, t: f'Couldn\'t change which tracks play by default. '
-                                                  f'{cap(EDIT_ERRORS.get(f["error"], f["error"]).rstrip("."))}. {after(f)}'.rstrip()),
+    "edit": ("Track flag change failed", lambda f, t: failed_edit(f)),
     "policy": ("Policy file didn't load", lambda f, t: f'{bold(f["file"])} didn\'t load, so no tracks are changed until it\'s fixed. {f["error"]}'),
-    "submatch": ("Wrong subtitles", lambda f, t: " ".join(sub_line(x, t, f["langs"]) for x in f["lines"])),
-    "subtiming": ("Subtitles out of sync", lambda f, t: " ".join(sub_line(x, t, f["langs"])   # a failed rewrite first, see title()
+    "submatch": ("Wrong subtitles", lambda f, t: per_item(sub_line(x, t, f["langs"]) for x in f["lines"])),
+    "subtiming": ("Subtitles out of sync", lambda f, t: per_item(sub_line(x, t, f["langs"])   # a failed rewrite first, see title()
                                                                  for x in sorted(f["lines"], key=lambda x: not failed_write(x, t)))),
     "burned_in": ("Burned-in subtitles", lambda f, t: burned(f, t)),
     "cover": ("Cover picture not moved", lambda f, t: cover_line(f)),
@@ -577,6 +606,8 @@ def title(f, t="done"):
         return "Stopped conversion", "amber"
     if f["kind"] == "unreadable" and not f.get("remux") and all(isinstance(x.get("unread"), str) for x in f["tracks"].values()):
         return LEFT_OUT, "amber"
+    if f["kind"] == "edit" and any(decide.prop(e) == decide.LANG_EDIT for e in f.get("planned") or ()):
+        return "Track change failed", "amber"   # a language tag is no flag
     return FINDINGS[f["kind"]][0], "amber"
 
 
@@ -669,6 +700,8 @@ def posts(f, rec=None):
 # rewords such a text posts each of those files again on its next rerun. The cause of a refused conversion that the
 # alert names is a fact too, see repack_causes(), and so is the cause of a failed rewrite that a subtitle sentence
 # names, see CAUSE_LINES. A file whose alert gains a cause posts once more. A finding with no cause keeps its reason.
+# The reason of a read-only edit finding adds its planned edits, so the same plan posts once, and a new plan posts again,
+# see reason(). A failed edit keeps the error alone, as in 2.27.0, so an upgrade posts no failed edit again.
 REASONS = {"language": ("want", "has"), "runtime": ("runs", "listed"), "duration": ("why",), "episode": ("imported", "said", "title", "names"),
            "content": ("signals",), "damage": ("fault", "line", "refusal", "doubts"),
            "repack": ("why", "refusals", "skipped", "note", "causes"), "unreadable": ("tracks",), "header": ("why",), "cut": ("why",),
@@ -710,6 +743,8 @@ def reason(f, rec):
             facts["tracks"] = order(dict(x, track=at(x["track"])) for x in facts.get("tracks") or ())
         elif f["kind"] == "unreadable":
             facts["tracks"] = order(facts.get("tracks") or ())
+        elif f["kind"] == "edit" and f["error"].startswith("read-only"):
+            facts["planned"] = f["planned"]
     return PER_RUN.sub("", json.dumps(facts, sort_keys=True))
 
 
@@ -1335,21 +1370,36 @@ def edit_change(rec, told):
     if "edited" not in (rec.get("result"), rec.get("edit_result")):
         return None
     after = {t["sel"]: t for t in rec.get("after") or []}
-    name = lambda e, lang=True: track_name(after[e[0]]["pos"], after[e[0]]["lang"] if lang else "und", after[e[0]]["pos"][1:], after[e[0]])
     off = lambda e: decide.prop(e) in ("flag-default", decide.FORCED_FLAG) and not e[1] and after[e[0]]["pos"] in told["flags"]
-    edits, heads, out = [e for e in rec.get("edits") or [] if not off(e)], [], []
+    heads, out = edit_lines([e for e in rec.get("edits") or [] if not off(e)], after)
+    if out:
+        return f"{cap(and_list(heads))} changed", " ".join(out)
+
+
+# The verb of each sentence of edit_lines(), as an edit that was made words it and as one that was not
+VERBS = {"Turned": "turn", "Marked": "mark", "Wrote": "write", "Made": "make", "Changed": "change", "Tagged": "tag"}
+
+
+def edit_lines(edits, after, done=True):
+    """(the kinds, the sentences) of the track edits edits, see edit_change(). after is {selector: track} of the tracks
+    as the edits leave them, see runner.flags(). With done False, each sentence says the edit was not made: "Couldn't
+    tag the audio (track 1) as English.", see failed_edit()."""
+    verb = (lambda w: w) if done else (lambda w: f"Couldn't {VERBS[w]}")
+    name = lambda e, lang=True: track_name(after[e[0]]["pos"], after[e[0]]["lang"] if lang else "und", after[e[0]]["pos"][1:], after[e[0]])
+    heads, out = [], []
     for prop, word, head in (("flag-default", "default", "default tracks"), (decide.FORCED_FLAG, "forced", "forced flag")):
         on, no = ([name(e) for e in edits if decide.prop(e) == prop and bool(e[1]) == v] for v in (True, False))
         parts = [f"on for {and_list(on)}"] * bool(on) + [f"off for {and_list(no)}"] * bool(no)
         if parts:
             heads.append(head + ("s" if head == "forced flag" and len(on + no) > 1 else ""))
-            out.append(f'Turned the {word} flag {", and ".join(parts)}.')
+            out.append(f'{verb("Turned")} the {word} flag {", and ".join(parts)}.')
     on, no = ([name(e) for e in edits if decide.prop(e) == decide.ORIGINAL_FLAG and e[1] == v] for v in (1, 0))
-    out += [f"Marked {and_list(on)} as the original language."] * bool(on) + [f"Marked {and_list(no)} as not the original language."] * bool(no)
+    out += [f'{verb("Marked")} {and_list(on)} as the original language.'] * bool(on) + \
+        [f'{verb("Marked")} {and_list(no)} as not the original language.'] * bool(no)
     if on or no:
         heads.append("original language flag" + ("s" if len(on + no) > 1 else ""))
     if said := [name(e) for e in edits if decide.prop(e) == decide.COMMENTARY_FLAG]:
-        out.append(f"Turned the commentary flag on for {and_list(said)}.")
+        out.append(f'{verb("Turned")} the commentary flag on for {and_list(said)}.')
         heads.append("commentary flag" + ("s" if len(said) > 1 else ""))
     tags = [e for e in edits if decide.prop(e) == decide.LANG_EDIT]
     # The old BCP 47 tag of each track with a LANG_IETF edit. Any other track had the BCP 47 tag of its legacy
@@ -1358,14 +1408,27 @@ def edit_change(rec, told):
     for e in tags:
         legacy, now = lang_word(e[2]), lang_word(after[e[0]]["lang"])
         was = lang_word(decide.track_tag({"language": e[2], "language_ietf": ietf.get(e[0])}))   # the language before the edit
-        out.append(f"Wrote the language tag of {name(e)} in its standard form." if legacy == was == now else
-                   f"Made the two language tags of {name(e)} agree." if was == now else
-                   f"Changed the language of {name(e, False)} from {was} to {bold(now)}." if was else
-                   f"Tagged {name(e, False)} as {bold(now)}.")
+        out.append(f'{verb("Wrote")} the language tag of {name(e)} in its standard form.' if legacy == was == now else
+                   f'{verb("Made")} the two language tags of {name(e)} agree.' if was == now else
+                   f'{verb("Changed")} the language of {name(e, False)} from {was} to {bold(now)}.' if was else
+                   f'{verb("Tagged")} {name(e, False)} as {bold(now)}.')
     if tags:
         heads.append("language tag" + ("s" if len(tags) > 1 else ""))
-    if out:
-        return f"{cap(and_list(heads))} changed", " ".join(out)
+    return heads, out
+
+
+def failed_edit(f):
+    """The text of the edit finding, see process.after_edit(). It names each planned edit as not made, with each track
+    by its place and the language the edit gives it, then the cause, see EDIT_ERRORS. "planned" holds the edits and
+    "tracks" the tracks before them, see runner.flags(). The default tracks of a file that still opens follow when an
+    edit was of a default flag, see after(). Only a run that wrote nothing says the original was not changed."""
+    new = {e[0]: e[1] for e in f["planned"] if decide.prop(e) == decide.LANG_EDIT}
+    tracks = {t["sel"]: dict(t, lang=new.get(t["sel"], t["lang"])) for t in f["tracks"]}
+    why = SOME_MADE if f.get("some") and f["error"].startswith("VERIFY FAILED") else \
+        next((v for k, v in EDIT_ERRORS.items() if f["error"].startswith(k)), cap(f["error"].rstrip(".")) + ".")
+    now = after(f) if f.get("unread") or any(decide.prop(e) == "flag-default" for e in f["planned"]) else ""
+    return " ".join(filter(None, [per_item(edit_lines(f["planned"], tracks, done=False)[1]), why, now]
+                           + ([] if f.get("changed") else ["The original file was not changed."])))
 
 
 def changes(rec):

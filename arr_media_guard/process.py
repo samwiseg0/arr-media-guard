@@ -336,17 +336,28 @@ def refresh(ctx, duration=True):
 def changed(rec, repack=True):
     """Whether the run of rec changed its file in a way Plex reads, so Plex analyzes it again: a flag edit, one a
     wrong-content re-grab followed too, or a remux that replaced it. repack False leaves out a conversion, as --sub-time
-    does. An edit of the Original language flag alone does not count, because Plex does not read that flag."""
+    does. A flag edit that failed after it wrote the file counts, see edit_wrote(). An edit of the Original language
+    flag alone does not count, because Plex does not read that flag."""
     edits = rec.get("edits") or []
     flag_only = bool(edits) and all(decide.prop(e) == decide.ORIGINAL_FLAG for e in edits)
-    return ("edited" in (rec.get("result"), rec.get("edit_result")) and not flag_only) \
+    return (("edited" in (rec.get("result"), rec.get("edit_result")) or rec.get("edit_wrote")) and not flag_only) \
         or bool({*config.REPAIRED, *(["repacked"] if repack else [])} & set(rec.get("reasons", [])))
+
+
+def wrote_file(ctx):
+    """Whether the run of ctx wrote its file: a change of changed(), or any other write since the run's stat, as
+    mkvpropedit that failed after it wrote, see runner.keep_second(). A file that went counts as written."""
+    try:
+        return changed(ctx.rec) or runner.file_key(os.stat(ctx.path)) != runner.file_key(ctx.st)
+    except OSError:
+        return True
 
 
 def wrote(rec):
     """Whether the run of rec wrote its file, or as a dry run plans to. It counts a flag edit, a header repair and a
-    subtitle remux. It counts a conversion only as a dry run plans it. A backfill's --limit counts these files."""
-    return rec["outcome"] in ("edited", "dry_run", "would_repack") \
+    subtitle remux, and a flag edit that failed after it wrote the file, see edit_wrote(). It counts a conversion only
+    as a dry run plans it. A backfill's --limit counts these files."""
+    return rec["outcome"] in ("edited", "dry_run", "would_repack") or bool(rec.get("edit_wrote")) \
         or bool({*config.REPAIRED, "would_repair_header", "would_remux_subtitles"} & set(rec.get("reasons", [])))
 
 
@@ -574,7 +585,7 @@ def languages(ctx):
                     os.remove(then)
         if ctx.shared:
             ctx.shared.reshare(ctx.st)
-    known, said = checks.item_languages(ctx.original, ctx.asked[0])
+    known, said, ctx.app_langs = checks.item_languages(ctx.original, ctx.asked[0], ctx.item)
     checked, read = {}, {}   # checked: read for the Original language flag alone, see decide.retag()
     if mkv:   # the subtitles a player shows by itself, and those whose tag the text can change
         shown = decide.defaults(d["edits"])
@@ -584,7 +595,7 @@ def languages(ctx):
             rec["read"] = {p: {"lang": x[0], "conf": x[1], "why": x[2]} for p, x in got_text.items()}
         read = {p: x[0] for p, x in got_text.items() if x[0] and p in want}
         checked |= {p: x[0] for p, x in got_text.items() if x[0] and p not in want}
-        tags = decide.retag(j, got, known, checks.langs(), said, read, ctx.content_lang, checked)
+        tags = decide.retag(j, got, known, checks.langs(), said, read, ctx.content_lang, checked, ctx.app_langs)
     lang = {t["pos"]: t["lang"] for t in d["tracks"]}
     fix = {p: x for p, x in (tags or {}).get("set", {}).items() if x != lang.get(p)}   # a new tag the decision does not read yet
     heard = {**fix, **got} if lid_when else fix   # outside those reasons a heard language counts only when the tag changes
@@ -792,7 +803,8 @@ def subtitle_checks(ctx):
     # The tracks whose default or forced flag the run turns off, by their place before any remux, so an alert says it only of them.
     # A deep analysis adds those its import turned off, as its alert takes the place of the import's held one, see logs.alert_findings().
     off = {e[0] for e in flag_edits(ctx, d, unmatched | set(strip)) if decide.prop(e) in ("flag-default", decide.FORCED_FLAG)}
-    ctx.cut = {t["pos"] for t in d["tracks"] if t["sel"] in off} | {p for h in ctx.held or () for p in h.get("flags") or ()}
+    sel = {t["pos"]: t["sel"] for t in d["tracks"]}   # each place keeps its selector, see shown_off()
+    ctx.cut = {p: sel.get(p) for p in {p for p, s in sel.items() if s in off} | {p for h in ctx.held or () for p in h.get("flags") or ()}}
     ctx.d, ctx.sync, ctx.timed_by, ctx.sides, ctx.others, ctx.unmatched, ctx.stay = d, sync, timed_by, sides, others, unmatched, stay
     ctx.fixes, ctx.remove, ctx.ends, ctx.flashy, ctx.moves, ctx.side_moves, ctx.recode = fixes, remove, ends, flashy, moves, side_moves, recode
     ctx.strip, ctx.later, ctx.bad_sides, ctx.covers, ctx.kept, ctx.unforce = strip, later | side_later, bad_sides, covers, kept, unforce
@@ -823,7 +835,7 @@ def flag_hearing(ctx):
             ctx.shared.reshare(ctx.st)
     if proven or heard:
         ctx.checked = {**ctx.checked, **proven, **heard}
-        ctx.tags = decide.retag(ctx.j, ctx.got, ctx.known, checks.langs(), ctx.said, ctx.read, ctx.content_lang, ctx.checked)
+        ctx.tags = decide.retag(ctx.j, ctx.got, ctx.known, checks.langs(), ctx.said, ctx.read, ctx.content_lang, ctx.checked, ctx.app_langs)
         ctx.d = decide.with_tags(decide.decide(ctx.j, ctx.original, ctx.kids, ctx.release, ctx.heard, ctx.spoken, ctx.wrong,
                                                ctx.unmatched | set(ctx.strip)), ctx.tags)   # as subtitle_checks() decides
 
@@ -907,7 +919,9 @@ def write_findings(ctx):
     contradicts its tag, by its place in the file the run leaves, and a header issue that stays."""
     rec, hp, hr, found = ctx.rec, ctx.hp, ctx.rec.get("header_repair") or {}, []
     if ctx.tags and ctx.tags["mismatch"]:
-        found.append({"kind": "sublang", "mismatch": ctx.tags["mismatch"], "muted": [n for n in ctx.d["notes"] if " loses its default and forced flags, " in n]})
+        sel, muted = {t["pos"]: t["sel"] for t in ctx.d["tracks"]}, [n for n in ctx.d["notes"] if " loses its default and forced flags, " in n]
+        off = shown_off(ctx, {n.split(" ")[0]: sel.get(n.split(" ")[0]) for n in muted})
+        found.append({"kind": "sublang", "mismatch": ctx.tags["mismatch"], "muted": [n for n in muted if n.split(" ")[0] in off]})
     code = None if ctx.ended or hr.get("edit") or hr.get("remux") else hr.get("code")   # the edit or subtitle finding names the failure
     if code in ("header_repair_failed", "subtitle_file_may_be_cut"):
         why = hr["result"].partition(": ")[2]
@@ -941,6 +955,9 @@ def act(ctx):
     ctx.acts = [n for n in sides if (ctx.sync_all.get(n) or {}).get("verdict") == "mismatch" or ((ctx.sync_all.get(n) or {}).get("timing") or {}).get("fix")
                 or n in ctx.side_ends or n in ctx.side_moves or n in ctx.bad_sides or n in ctx.unforce]
     ctx.wrote = writes(ctx)
+    # The edits an earlier run planned that the file still lacks, as the edit failed or the file is read-only, see
+    # after_edit(). A deep analysis or a recheck hears no language, so it never plans some of them.
+    ctx.unmade = decide.unapplied(ctx.j, subtitles.sub_unmade(ctx.path)) if ctx.background and ctx.mkv else []
     if ctx.shared and ctx.apply and (certain or vcertain or (ctx.mkv and (d["edits"] or ctx.acts or ctx.subplan or ctx.head))):
         ctx.shared.exclusive(ctx.st)
     if certain:
@@ -959,6 +976,10 @@ def act(ctx):
             set_by = "an earlier run set the flags" if ctx.recheck else "the import set the flags"
             rec["flags_kept"] = (set_by if ctx.app else "no app lists the file, so no original language is known") + \
                 ", and only a subtitle verdict changes a flag"
+            # The flags it keeps still need the edit of an earlier run, as that edit did not land or the file is read-only.
+            # Its saved result then asks for that edit, see after_edit(). Read before the write, which sets the marks anew.
+            if ctx.background and (not os.access(ctx.path, os.W_OK) or checks.edit_unmade(ctx.path)):
+                rec["flags_unmade"] = True
         gate.compare(ctx, **ctx.wrote)   # first, so a plan that differs refuses before any write of the run
         if write(ctx):   # the one write and the sidecar step of after_edit() go through the gate, see gate.allow()
             return True
@@ -1130,7 +1151,7 @@ def write(ctx):
     # The plan of the new file as it reads with no edit carried, as after a remux in 2.18.3. Its edits are the change
     # from the original. mkvpropedit makes those the remux did not, and takes back a carried edit the plan no longer asks for.
     probe = unedited(ctx.j, j, carried) if carried else ctx.j
-    ctx.tags = decide.retag(probe, ctx.got, ctx.known, checks.langs(), ctx.said, ctx.read, ctx.content_lang, ctx.checked)
+    ctx.tags = decide.retag(probe, ctx.got, ctx.known, checks.langs(), ctx.said, ctx.read, ctx.content_lang, ctx.checked, ctx.app_langs)
     ctx.d = muted_plan(decide.with_tags(decide.decide(probe, ctx.original, ctx.kids, ctx.release, ctx.heard, ctx.spoken, ctx.wrong, ctx.unmatched),
                                         ctx.tags), ctx.muted)
     want = flag_edits(ctx, ctx.d, ctx.unmatched)
@@ -1224,6 +1245,18 @@ def quiet_result(rec, apply, source):
     return hr["result"] if hr.get("code") in config.REPAIRED else None
 
 
+def shown_off(ctx, sels):
+    """The places of sels, {place: track selector}, whose tracks the file shows with neither a default nor a forced flag
+    after a flag edit that failed, or that a hard link or a read-only file refused. An alert says the run turned off
+    only those. A file that no longer reads counts with the flags the edit found. After any other run every place of
+    sels counts. A remux keeps the track UIDs, so a selector finds its track in the new file, see unedited()."""
+    rec = ctx.rec
+    if not ctx.apply or rec["outcome"] not in ("hardlinked", "read_only", "edit_failed", "verify_failed"):
+        return set(sels)
+    now = {t["sel"]: t for t in rec.get("after") or rec.get("before") or []}
+    return {p for p, s in sels.items() if (t := now.get(s)) and not (t["default"] or t["forced"])}
+
+
 def after_edit(ctx):
     """The rescan after a change, the sidecars, the subtitle cache and alerts, then the lock goes, see sidecar_fix(). A
     file whose subtitle remux showed it damaged gets no sidecar fix and no subtitle alert, see write(). So does a file
@@ -1241,7 +1274,7 @@ def after_edit(ctx):
         rec.update(outcome=named[0], result=named[1])
     elif rec["outcome"] == "no_change" and (said := quiet_result(rec, ctx.apply, ctx.source)):   # the outcome stays, so every count stays
         rec["result"] = said
-    found = subtitles.sub_findings(rec, ctx.sync_all, ctx.stay, ctx.starts, ctx.cut)
+    found = subtitles.sub_findings(rec, ctx.sync_all, ctx.stay, ctx.starts, shown_off(ctx, ctx.cut))
     rm = rec.get("subremux") or {}
     # A cover move that failed or could not run. With subtitle fixes, the alert that says why the rewrite failed takes
     # one more sentence for it, so the run posts once. Only a sentence of a subtitle fix in this remux holds its result.
@@ -1263,6 +1296,11 @@ def after_edit(ctx):
         else:
             ctx.rest.append(report.unreadable_finding({}, rec["repack"].get("kept"), rec["container"], remux=remux))
     ctx.rest += [] if hurt else found
+    # The edits the file did not get: those a failed edit left undone, see edit(), and every edit a read-only file
+    # refused. The rest of the run's edits it made.
+    failed = rec["outcome"] in ("edit_failed", "verify_failed", "read_only")
+    own = rec.get("unmade", rec.get("edits") or []) if failed else []
+    made = [e for e in rec.get("edits") or [] if e not in own] if failed or "edited" in (rec.get("result"), rec.get("edit_result")) else []
     if ctx.mkv and ctx.subs_on and checks.lid_ready():   # a backfill with --sub-check skips the file while it stays as it is and needs nothing more
         planned = ctx.fixes or ctx.remove or ctx.ends or ctx.moves or ctx.recode or ctx.strip
         done = ctx.apply and rec["outcome"] in ("edited", "no_change", "subtitles_remuxed", "sidecars_changed") and (rec.get("subremux") or {}).get("done", not planned) \
@@ -1279,13 +1317,25 @@ def after_edit(ctx):
         unmade = not subtitles.sub_fixes(ctx.source) and (any(r.get("verdict") == "mismatch" for r in ctx.sync_all.values())
                                                           or any({"fix", "unfixable"} & set(f) for f in found.values()))
         unmade = unmade or any("unread" in f for f in found.values())
-        # A flag edit that a dry run plans or that failed asks for an action too, so the next apply still takes the file,
-        # see sub_cached(). A hard link or a read-only file refuses every edit, so it asks for none.
-        flags = bool(rec.get("edits")) and (not ctx.apply or rec["outcome"] in ("edit_failed", "verify_failed"))
-        subtitles.sub_cache(ctx.path, rec, ctx.depth, ctx.app, bool(planned or ctx.acts) and not done or flags or bool(ctx.later) or stopped or unmade)
-    if rec["outcome"] in ("verify_failed", "edit_failed"):
+        # A flag edit that a dry run plans, that failed, or that a read-only file refused asks for an action too, so the
+        # next apply still takes the file, see sub_cached(). A hard link refuses every edit, so it asks for none. A deep
+        # analysis or a recheck keeps the flags its decision would change, see act(). When an earlier edit of them did
+        # not land, or the file is read-only, its result takes the place of the import's and asks for that edit too.
+        # The result keeps the edits that did not land, so a later deep analysis or recheck asks for them too. An edit
+        # this run made leaves the ask.
+        lacks = own + [e for e in ctx.unmade if e not in own and e not in made]
+        flags = bool(rec.get("edits")) and not ctx.apply or bool(lacks) or bool(rec.get("flags_unmade"))
+        subtitles.sub_cache(ctx.path, rec, ctx.depth, ctx.app, bool(planned or ctx.acts) and not done or flags or bool(ctx.later) or stopped or unmade,
+                            unmade=lacks)
+    # The alert names the edits the file did not get, see report.failed_edit(). A deep analysis or a recheck names only
+    # those no earlier run asked for, see act(). They post under a marker of their own, so the alert of the earlier run
+    # keeps its reason and never posts again, see logs.alert(). "some" says the file got some of the run's edits.
+    planned = [e for e in own if e not in ctx.unmade]
+    if planned:
         ctx.rest.append({"kind": "edit", "error": short_error(rec["result"], rec["path"]), "unread": rec.get("after_error"),
-                         "on": None if "after" not in rec else [f'{t["pos"]} {t["lang"]}' for t in rec["after"] if t["default"]]})
+                         "on": None if "after" not in rec else [f'{t["pos"]} {t["lang"]}' for t in rec["after"] if t["default"]],
+                         "planned": planned, "tracks": rec["before"], "changed": wrote_file(ctx), **({"mark": "edit_new"} if ctx.unmade else {}),
+                         **({"some": True} if len(own) < len(rec["edits"]) else {})})
     if ctx.lock is not None:   # the edit is done, and the checks below only read the file
         fcntl.flock(ctx.lock, fcntl.LOCK_UN)
     # A stopped run of the job left the extras of its conversion hidden, see stop_line(). This run settles them.
@@ -1415,9 +1465,9 @@ def quick_check(ctx):
 def alerts(ctx):
     """The findings of the run in the record, and their alerts, posted unless post is False. The deep analysis and a
     recheck alert on the subtitles only, because the import alerted on the rest. The subtitles they took out are among
-    them, see report.unreadable_finding(). An import whose file gets the deep
-    analysis holds the subtitle alerts in held, because that analysis checks them again and posts what it still finds,
-    see logs.alert_findings() and runner.queue_deep_analysis()."""
+    them, see report.unreadable_finding(). So is their own flag edit that failed or that a read-only file refused. An
+    import whose file gets the deep analysis holds the subtitle alerts in held, because that analysis checks them again
+    and posts what it still finds, see logs.alert_findings() and runner.queue_deep_analysis()."""
     config.DEADLINE.stop()   # the checks are over, as after a file the app removed, so the posts run with no limit
     rec = ctx.rec
     try:
@@ -1428,7 +1478,8 @@ def alerts(ctx):
     except Exception as ex:   # a finding must never cost the decision line or the Plex analyze of an edited file
         rec["alert_error"] = config.mask(f"{type(ex).__name__}: {ex}")[:200]
         problems = ctx.first + ctx.rest
-    rec["findings"] = [p for p in problems if not ctx.background or p["kind"] in (*logs.DEEP_KINDS, "unreadable", "cover")]
+    # The edit finding of a background run is about its own flag edit, see flag_edits()
+    rec["findings"] = [p for p in problems if not ctx.background or p["kind"] in (*logs.DEEP_KINDS, "unreadable", "cover", "edit")]
     rec["alert_kinds"] = [p["kind"] for p in rec["findings"]]
     if ctx.post:   # after the edit, so a failed post never blocks one
         ctx.held = [] if ctx.mode == "import" and runner.deep_wanted(rec) else None
@@ -1483,14 +1534,15 @@ def plan_inputs(ctx):
     burn-in job keeps them, see runner.queue_burn_in()."""
     return dict(original=ctx.original, kids=ctx.kids, release=ctx.release, heard=ctx.heard, spoken=ctx.spoken, wrong=ctx.wrong,
                 unmatched=sorted(ctx.unmatched), got=ctx.got, known=sorted(ctx.known), said=sorted(ctx.said), read=ctx.read,
-                content_lang=ctx.content_lang, checked=ctx.checked)
+                content_lang=ctx.content_lang, checked=ctx.checked, app_langs=sorted(ctx.app_langs))
 
 
 def replan(after, p):
     """The decision and the tag edits of after, the probe of an edited file, from p, the plan_inputs() of the run that
-    planned it. The import's check after its edit and a burn-in job's both use it."""
+    planned it. The import's check after its edit and a burn-in job's both use it. p of 2.27.0 or older has no app_langs."""
     return decide.with_tags(decide.decide(after, p["original"], p["kids"], p["release"], p["heard"], p["spoken"], p["wrong"], set(p["unmatched"])),
-                            decide.retag(after, p["got"], set(p["known"]), checks.langs(), set(p["said"]), p["read"], p["content_lang"], p["checked"]))
+                            decide.retag(after, p["got"], set(p["known"]), checks.langs(), set(p["said"]), p["read"], p["content_lang"], p["checked"],
+                                         p.get("app_langs") or ()))
 
 
 def muted_edits(edits, ts):
@@ -1548,6 +1600,15 @@ def rechecked(p):
     return {"edits": len(p["edits"]), "undecided": p.get("abstain"), "invariants": [c for c, _ in decide.invariants(p["tracks"], [], p["cls"], set(p["orig"]))]}
 
 
+def refusal(rec, result, **more):
+    """The record of a flag edit that edit() refused before mkvpropedit ran: edit_failed with result and more, and the
+    flags as they were. Its mark asks a later deep analysis or recheck for the edit, see checks.edit_unmade(). A store
+    error loses the mark and never the record."""
+    with contextlib.suppress(sqlite3.Error):
+        store.put(checks.EDIT_REFUSED, rec["path"], True)
+    return dict(rec, outcome="edit_failed", result=result, after=rec["before"], **more)
+
+
 def edit(rec, j, edits, apply, replan=None, ts=None, hp=None):
     """mkvpropedit the planned flags and verify them with a second probe. Returns the record with the result.
     replan(after) plans the edited file again. Its edit count and the invariants of the new state go in "recheck",
@@ -1590,8 +1651,8 @@ def edit(rec, j, edits, apply, replan=None, ts=None, hp=None):
             rec["header_repair"] = dict(info, issue=hp["issue"], result=result, code=code)
             why = None if code in config.REPAIRED else result
         if why:   # one alert, the edit finding, names the repair that failed too, see write_findings()
-            return dict(rec, outcome="edit_failed", result=f"not edited, as a flag edit would put {room} inside the Matroska Segment: {why}",
-                        after=rec["before"], **({"header_repair": dict(rec["header_repair"], edit=True)} if "header_repair" in rec else {}))   # nothing changed
+            return refusal(rec, f"not edited, as a flag edit would put {room} inside the Matroska Segment: {why}",
+                           **({"header_repair": dict(rec["header_repair"], edit=True)} if "header_repair" in rec else {}))
         logs.log(dict(rec, outcome=code, result=result))   # the original is kept a while, so its record is on disk before anything else runs
     else:
         # An outside write since before is another file: no edit, and no mark moves to it. repack() checks this itself.
@@ -1601,8 +1662,8 @@ def edit(rec, j, edits, apply, replan=None, ts=None, hp=None):
                 config.DEADLINE.stop()
                 logs.log(dict(rec, result="editing"))   # the undo record exists before the file changes
                 e = subprocess.run(["mkvpropedit", path] + propedit_args(edits, 1), capture_output=True, text=True, errors="replace")
-        except runner.Stopped as ex:   # a stop came before the edit, so nothing changed
-            return dict(rec, outcome="edit_failed", result=f"not edited: {ex}", after=rec["before"])
+        except runner.Stopped as ex:   # a stop came before the edit
+            return refusal(rec, f"not edited: {ex}")
     # The carries below move the hook's state to the file now. mkvpropedit edits in place, so the inode stays, and the
     # repack's file_key names its own file. An import during the edit is another file, and it gets nothing.
     if not remuxed:   # the repack's swap gives its file the second itself, see remux.Swap.check()
@@ -1613,11 +1674,12 @@ def edit(rec, j, edits, apply, replan=None, ts=None, hp=None):
     own = runner.carry_marks(path, before, proven, (runner.DAMAGED, runner.MUTED))
     if not remuxed and e.returncode not in (0, 1):   # it may still have written. A run can fail on "Tracks" and still set the flags.
         rec.update(outcome="edit_failed", result="mkvpropedit failed: " + ((e.stdout + e.stderr).strip()[-300:] or f"exit code {e.returncode}"))
-        try:
-            rec["after"] = runner.flags(checks.mkvmerge(path), rec.get("original"))
+        try:   # it may have made some edits, so the alert names only the rest
+            probe = checks.mkvmerge(path)
+            rec["after"], rec["unmade"] = runner.flags(probe, rec.get("original")), decide.unapplied(probe, edits)
         except Exception as ex:
             rec["after_error"] = config.mask(f"{type(ex).__name__}: {ex}")[:300]
-        return rec
+        return dict(rec, **edit_wrote(path, before, edits, rec.get("unmade", edits)))
     if own:   # a failed edit carries neither, so the next check hears the file again and the next write keeps it anew
         runner.carry_marks(path, before, proven, (vault.WROTE,))   # relayout() below reuses the keep
         checks.lid_carry(path, before, None, own)
@@ -1627,8 +1689,8 @@ def edit(rec, j, edits, apply, replan=None, ts=None, hp=None):
     if config.CFG.header_repair and not remuxed and not hp.get("tried") and checks.layout_of(path):   # fix 1
         after = relayout(rec, path, after)
     rec["after"] = runner.flags(after, rec.get("original"))
-    if decide.unapplied(after, edits):
-        return dict(rec, outcome="verify_failed", result="VERIFY FAILED, flags did not change")
+    if unmade := decide.unapplied(after, edits):
+        return dict(rec, outcome="verify_failed", result="VERIFY FAILED, flags did not change", unmade=unmade, **edit_wrote(path, before, edits, unmade))
     rec = dict(rec, outcome="edited", result="edited")
     if replan:
         try:
@@ -1636,6 +1698,17 @@ def edit(rec, j, edits, apply, replan=None, ts=None, hp=None):
         except Exception as ex:
             rec["recheck"] = {"error": config.mask(f"{type(ex).__name__}: {ex}")[:200]}
     return rec
+
+
+def edit_wrote(path, before, edits, unmade):
+    """{"edit_wrote": True} when a flag edit that failed wrote the file of path all the same: the probe after it shows
+    an edit made, or the stat differs from before, see runner.keep_second(). A file that went counts as written. Plex
+    then analyzes the file, see changed()."""
+    try:
+        wrote = len(unmade) < len(edits) or runner.file_key(os.stat(path)) != runner.file_key(before)
+    except OSError:
+        wrote = True
+    return {"edit_wrote": True} if wrote else {}
 
 
 def relayout(rec, path, j):

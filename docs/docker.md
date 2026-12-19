@@ -146,6 +146,10 @@ and group the apps run as. At each start, the container gives every file in `/co
 The start script, [docker/arr-media-guard.sh](../docker/arr-media-guard.sh), drops every other group of that user. So a
 media folder that only another group of that user may write stays read-only for AMG.
 
+A file that `PUID:PGID` cannot write keeps its tracks as they are. AMG posts the "Track flag change failed" alert, or
+"Track change failed" when a language tag is among the changes. The alert names each change it could not make. Once the file is writable, the next run that applies makes
+them, such as `--check --apply` or a backfill with `--sub-check --apply`.
+
 `PUID:PGID` must be able to write the folders of kept files at the top of each mount.
 [regrabs.md](regrabs.md#where-the-folders-go) says where they go when it cannot.
 

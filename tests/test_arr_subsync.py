@@ -561,15 +561,16 @@ def leaned(i):
 def test_a_fix_must_put_more_matched_cues_in_their_spans(trk, gain, fix):
     """The word check's line through a right track that leans where its windows lie runs just past MIN_SHIFT, and
     1001/1000 fits the three windows. Every matched cue falls in its span as it is and after the fix, so with gain, as
-    an import judges, the times stay with the offset in "unfixed". A real drift from +0.5 s puts 64% of the matched cues
-    in their spans as they are and all of them after the fix, so it gets the fix."""
+    an import judges, the times stay with the offset in "unfixed", and "refused" keeps the fix for the decision line. A
+    real drift from +0.5 s puts 64% of the matched cues in their spans as they are and all of them after the fix, so it
+    gets the fix."""
     stop = s.decide.STOPWORDS.get("eng", frozenset())
     first = s.windows(trk, DURATION, stop)
     ask = s.check(heard(first), trk, "eng", DURATION, gain=gain)["timing"]["confirm"]
     middle = [round(s.moved(m * 1000, ask) / 1000, 1) for m in s.windows(trk, DURATION, stop, parts=s.middle(ask, DURATION))]
     t = s.check(heard(first + middle), trk, "eng", DURATION, gain=gain)["timing"]
     assert t["fix"] == fix and t["spans"] == ([0.643, 1.0] if fix and fix["offset"] > 0 else [1.0, 1.0]), t
-    assert fix or (t["unfixed"] == -0.757 and t["why"].endswith("100% of the matched cues in their spans, but 100% sit in them as they are, "
+    assert fix or (t["unfixed"] == -0.757 and t["refused"] == {"rate": "1001/1000", "offset": -0.757} and t["why"].endswith("100% of the matched cues in their spans, but 100% sit in them as they are, "
                                                                 "so the times stay")), t
 
 

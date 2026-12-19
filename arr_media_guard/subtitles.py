@@ -1251,7 +1251,7 @@ def side_stats(path):
 # for a change of speed or wording, keeps every older result. tests/test_arr_media_guard.py checks each entry against
 # SUB_FINDINGS and the version.
 SUB_CHECKS = {
-    "subtitle_match": {"version": 5, "fixes": {2: ["off", "steps"]}},   # the word check of a subtitle in an audio
+    "subtitle_match": {"version": 6, "fixes": {2: ["off", "steps"]}},   # the word check of a subtitle in an audio
                                                        # language, and its fix. Version 2 reads a roll-up caption by its new
                                                        # line, and the deep analysis of 2.7.0 fitted a drift. Both can fix or
                                                        # clear times that version 1 left off or in steps. In version 3 the
@@ -1261,6 +1261,9 @@ SUB_CHECKS = {
                                                        # version 3 adds no entry. Version 4 words each window's offset as
                                                        # late or early, and adds no entry. Version 5 checks a dense forced
                                                        # sidecar. It adds no entry, so no old file gets a recheck for it.
+                                                       # Version 6 posts no window of a track whose fit is in time and no
+                                                       # unsure window, and words a refused plain shift as one offset. It
+                                                       # moves no line, so it adds no entry.
     "reference_timing": {"version": 4, "fixes": {}},   # a subtitle timed against one whose words matched. Version 2 words
                                                        # each slice's offset as late or early, and adds no entry. Version 3
                                                        # takes a full forced sidecar as a reference, and adds no entry.
@@ -1268,7 +1271,7 @@ SUB_CHECKS = {
                                                        # and words its alert anew. It moves no line, so it adds no entry.
     "foreign_timing": {"version": 1, "fixes": {}},     # Foreign subtitle timing and Incorrect subtitle identification. A
                                                        # version 2 that fixes the subtitles 1 left off adds 2: ["off"].
-    "garbled_repair": {"version": 5, "fixes": {2: None}},   # Version 2 repairs only UTF-8 text, takes out a garbled ASS,
+    "garbled_repair": {"version": 6, "fixes": {2: None}},   # Version 2 repairs only UTF-8 text, takes out a garbled ASS,
                                                        # SSA or WebVTT track, and repairs or renames a garbled .srt sidecar.
                                                        # Version 1 checked no sidecar and no ASS, SSA or WebVTT track. A
                                                        # result names no codec, so each older result gets one recheck.
@@ -1280,6 +1283,8 @@ SUB_CHECKS = {
                                                        # a recheck cannot bring back a track taken out, so it adds no entry.
                                                        # Version 5 repairs GBK text too. A track it repairs was taken out
                                                        # before, unless a run kept it, so it adds no entry either.
+                                                       # Version 6 words a SubRip track taken out for bytes that are not
+                                                       # UTF-8 by its broken characters. A wording change adds no entry.
     "flash": {"version": 3, "fixes": {2: ["fix"], 3: ["fix"]}},    # lines that flash by too fast to read. Version 2
                                                        # writes the new ends of a HandBrake ASS track, whose events end in a
                                                        # NUL byte. Version 1 failed there, and its result says fix. Version 3
@@ -1333,11 +1338,12 @@ def sub_found(rec):
     return {k: sorted(set().union(*v)) for k, v in out.items()}
 
 
-def sub_cache(path, rec, mode, app, pending):
+def sub_cache(path, rec, mode, app, pending, unmade=()):
     """Save the subtitle check of the run of rec, of mode, for path as it is now, see lid.verdict_put(): the version
     and the findings of each check the run made (SUB_RUNS), the app and the sidecars. The rows are the saved results.
     A result that asks for nothing keeps a saved result of a run with more checks that still holds, see sub_cached().
-    So the import check of a job a backfill queued keeps the deep analysis of a file it did not change."""
+    So the import check of a job a backfill queued keeps the deep analysis of a file it did not change. unmade holds
+    the flag and language edits the file did not get, see sub_unmade()."""
     with contextlib.suppress(ImportError):
         from . import lid
         if not pending and any(sub_cached(path, r) for r in SUB_RUNS if set(SUB_RUNS[mode]) < set(SUB_RUNS[r])):
@@ -1345,7 +1351,18 @@ def sub_cache(path, rec, mode, app, pending):
         found = sub_found(rec)
         lid.verdict_put(os.path.join(config.CFG.state_dir, "lid.sqlite"), path,
                         {"checks": {c: {"version": SUB_CHECKS[c]["version"], "found": found[c]} for c in SUB_RUNS[mode]}, "app": app, "mode": mode,
-                         "sidecars": side_stats(path)}, pending)
+                         "sidecars": side_stats(path), **({"unmade": list(unmade)} if unmade else {})}, pending)
+
+
+def sub_unmade(path):
+    """The edits that the saved result of path as it is now asks for, see sub_cache(): those a run planned and the file
+    did not get. A result with them asks for an action, see process.after_edit(). It never raises."""
+    try:
+        from . import lid
+    except ImportError:
+        return []
+    got = lid.verdict_get(os.path.join(config.CFG.state_dir, "lid.sqlite"), path)
+    return (got[0].get("unmade") or []) if got and isinstance(got[0], dict) else []
 
 
 def sub_fixed(result):
@@ -1840,11 +1857,13 @@ def sub_findings(rec, sync, unmatched, starts=None, cut=()):
     # The tracks whose text is garbled, by their place before any remux. A track that cannot be repaired is taken out
     # with its bytes kept beside the video, or stays when a setting keeps it or its read was cut, see subtitle_checks().
     # The tracks taken out and the garbled sidecars renamed go to one unreadable finding, as a conversion's do. The
-    # repairs of the run go into it too, below.
+    # repairs of the run go into it too, below. A track taken out for bytes that are not UTF-8 holds "encoding", so the
+    # finding names its broken characters.
     garbled, mine, out = rec.get("garbled") or {}, rm.get("recoded") or [], rm.get("stripped") or {}
     wrong += [{"code": "repaired", "tracks": mine, "kept": rm.get("kept")}] if mine and rm.get("done") else []
     facts = {x["i"]: x for x in rm.get("tracks_before") or []}
-    gone = {p: dict(facts.get(p) or {"lang": garbled[p]["tag"]}, sidecar=n) for p, n in out.items()} if rm.get("done") else {}
+    gone = {p: dict(facts.get(p) or {"lang": garbled[p]["tag"]}, sidecar=n, **({"encoding": True} if (garbled.get(p) or {}).get("encoding") else {}))
+            for p, n in out.items()} if rm.get("done") else {}
     gone.update({e["name"]: {"sidecar": e["to"]} for e in rec.get("sidecars") or [] if e["action"] == "rename" and e["result"] == "renamed"})
     unreadable = [report.unreadable_finding(gone, rm.get("kept") if out and rm.get("done") else None, mark="unreadable_subtitles")] if gone else []
     rest = sorted(p for p, g in garbled.items() if not g["repair"] and p not in out)
