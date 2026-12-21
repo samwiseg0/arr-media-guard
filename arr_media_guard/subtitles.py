@@ -618,11 +618,14 @@ def sub_hold(ts, known, lang):
     """Why a mismatch of a subtitle in lang cannot count, or None (docs/design.md, "Subtitle match"). A right subtitle
     can translate other speech than the audio it is compared with, such as the Japanese original beside an English
     dub. A dub script and a translation use other words, so such a track can read as a mismatch. known holds the
-    item's original languages as 639-2 codes, from the app or TMDB. When it names one, the mismatch counts unless the
+    item's original languages as 639-2 codes, from the app or TMDB. When the two name different languages, known is a
+    checks.Split, and the mismatch never counts. When known names one language, the mismatch counts unless the
     original is another language than the subtitle, so an English original with a Spanish dub keeps the check. When
     no original is known, another main audio language in the file stands in for it. ts is decide.classify()."""
     key = decide.lang_key(lang)
     orig = {decide.lang_key(x): x for x in sorted(known or ()) if x and x not in decide.UNTAGGED}
+    if isinstance(known, checks.Split):
+        return f"the app and TMDB name different original languages, {' and '.join(sorted(orig.values()))}, and the subtitle may translate either"
     if orig:
         return None if key in orig else f"the original language is {', '.join(sorted(orig.values()))}, and the subtitle may translate it"
     other = sorted({t["lang"] for t in ts if t["kind"] == "a" and t["role"] == "main" and t["lang"] not in decide.UNTAGGED
@@ -1251,7 +1254,7 @@ def side_stats(path):
 # for a change of speed or wording, keeps every older result. tests/test_arr_media_guard.py checks each entry against
 # SUB_FINDINGS and the version.
 SUB_CHECKS = {
-    "subtitle_match": {"version": 6, "fixes": {2: ["off", "steps"]}},   # the word check of a subtitle in an audio
+    "subtitle_match": {"version": 7, "fixes": {2: ["off", "steps"]}},   # the word check of a subtitle in an audio
                                                        # language, and its fix. Version 2 reads a roll-up caption by its new
                                                        # line, and the deep analysis of 2.7.0 fitted a drift. Both can fix or
                                                        # clear times that version 1 left off or in steps. In version 3 the
@@ -1263,7 +1266,9 @@ SUB_CHECKS = {
                                                        # sidecar. It adds no entry, so no old file gets a recheck for it.
                                                        # Version 6 posts no window of a track whose fit is in time and no
                                                        # unsure window, and words a refused plain shift as one offset. It
-                                                       # moves no line, so it adds no entry.
+                                                       # moves no line, so it adds no entry. Version 7 holds a mismatch
+                                                       # when the app and TMDB name different original languages. A
+                                                       # recheck cannot bring back a track taken out, so it adds no entry.
     "reference_timing": {"version": 4, "fixes": {}},   # a subtitle timed against one whose words matched. Version 2 words
                                                        # each slice's offset as late or early, and adds no entry. Version 3
                                                        # takes a full forced sidecar as a reference, and adds no entry.

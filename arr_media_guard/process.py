@@ -210,6 +210,7 @@ class Ctx:
     held: list = None   # the alerts an import holds for the deep analysis of its file, see alerts(). The deep analysis gets them from its job.
     planned: list = None   # the file key of the dry run whose plan a queued job applies, see start() and cli.planned_file()
     row: dict = None   # the plan row that the apply of a queued job follows, see gate.allow()
+    asked: tuple = None   # checks.tmdb_ask() of the item, see header()
 
     def __post_init__(self):
         if self.mode not in MODES:
@@ -403,11 +404,13 @@ def conversion(ctx):
         raise runner.Replan("the file needs a repack")
     if ctx.waits:   # a conversion of a film takes minutes, so an import that waits goes first
         runner.deep_waits()
-    was = ctx.path
+    was, sub = ctx.path, ctx.subs_on and subtitles.sub_fixes(ctx.source)
+    if sub:   # the subtitle check holds a mismatch by TMDB's original language too, see subtitles.sub_hold(). header() reuses the answer.
+        ctx.asked = checks.tmdb_ask(ctx.app, ctx.item)
     got, result, rec["repack"], ctx.path = gate.allow(ctx, "conversion", lambda: convert.convert(
-        ctx.app, ctx.path, j, st, ctx.apply, rec["ids"], ctx.lock, ctx.pool, ctx.force, ctx.subs_on and subtitles.sub_fixes(ctx.source),
-        decide.codes(ctx.original), shared=bool(ctx.shared or ctx.pool), source=ctx.source, outside=ctx.check == "outside",
-        compare=lambda mine: gate.opened(ctx, "conversion", convert_plan=mine)), late=True)   # the compare comes before the first write, see convert()
+        ctx.app, ctx.path, j, st, ctx.apply, rec["ids"], ctx.lock, ctx.pool, ctx.force, sub,
+        checks.item_languages(ctx.original, ctx.asked and ctx.asked[0])[0], shared=bool(ctx.shared or ctx.pool), source=ctx.source, outside=ctx.check == "outside",
+        original=ctx.original, compare=lambda mine: gate.opened(ctx, "conversion", convert_plan=mine)), late=True)   # the compare comes before the first write, see convert()
     path = ctx.path
     # A relink gives the file a new id: the new name, or the original that convert_undo() imported again. The new name
     # always replaces the old id. Its id is None when an undo found the new name listed but could not read the id, and
@@ -507,7 +510,8 @@ def header(ctx):
     them (hp["first"]). Any other issue waits for the one write of the run, see write(). ctx.head is then the header
     stage of check_video() that write() repairs. ctx.stage is the header stage of the file as it is now, for edit()."""
     rec, j, path = ctx.rec, ctx.j, ctx.path
-    ctx.asked = checks.tmdb_ask(ctx.app, ctx.item)   # the forced-flag clear of an English original needs TMDB's spoken languages. metadata() reuses it.
+    if ctx.asked is None:   # a conversion with a subtitle check asked already, see conversion()
+        ctx.asked = checks.tmdb_ask(ctx.app, ctx.item)   # the forced-flag clear of an English original needs TMDB's spoken languages. metadata() reuses it.
     ctx.hp = ctx.vpre = ctx.head = None   # header_probe(), and the video check of a file with a header issue, which looks for real damage first
     ctx.ended = False   # a subtitle remux ended a header issue that stayed, see write()
     ctx.header_plan = None   # what the header repair writes, see writes()
@@ -1501,15 +1505,17 @@ def content_finding(ev):
 
 def file_alerts(d, file_checks, meta, original, item, app=None):
     """The language, duration and runtime findings of one file. The metadata checks decide them when they ran. The
-    language alert fires on a wrong verdict, or on the decision's wrong_language when TMDB cannot tell. Its "has" names
-    the main audio. "aside" lists [language, role] of each other audio track in a wanted language, such as an English
-    commentary. "listed" is [source, language] of the original language: TMDB when its original agrees, else the app.
+    language alert fires on a wrong verdict, or on the decision's wrong_language when TMDB cannot tell. Its "want" names
+    English and the app's original language, or "the original language" when decide.codes() finds no code in the
+    app's name, as for Unknown. Its "has" names the main audio. "aside" lists [language, role] of each other audio
+    track in a wanted language, such as an English commentary. "listed" is [source, language] of the original language:
+    TMDB when its original agrees, else the app.
     The runtime alert needs a trusted duration. Without the checks, decide.checks() decides as before them."""
     ev = (meta or {}).get("evidence")
     verdict = {s["kind"]: s["verdict"] for s in (ev or {}).get("signals", [])}
     out = []
     if verdict.get("language") == "wrong" or (verdict.get("language", "unknown") == "unknown" and d["wrong_language"]):
-        want = "English" if "eng" in decide.codes(original) else f"English or {original or 'the original language'}"
+        want = "English" if "eng" in decide.codes(original) else f"English or {original if decide.codes(original) else 'the original language'}"
         audio, wanted = [t for t in d["tracks"] if t["kind"] == "a"], decide.codes(original) | {"eng"}
         tmdb = ((meta or {}).get("expected") or {}).get("original")
         by = "TMDB" if tmdb and tmdb in decide.codes(original) else (config.program(app) or "").capitalize()

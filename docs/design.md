@@ -1831,7 +1831,9 @@ player shows them. Then it names the stream, how far it moved, and the time of t
 moved.
 A conversion writes each frame in its own block (`--disable-lacing`), so the new file stores a time for every frame. A
 Matroska source, such as a WebM, gives an audio track that mkvmerge would time on its own its planned times, see
-"Planned audio times". MP4 timed text becomes SubRip, and its cues must match.
+"Planned audio times". A Matroska source converts with the two `--engage` options of the subtitle remux,
+`remux.KEEP_PACKETS`. So each line of a text subtitle keeps the spaces at its ends, and each HEVC keyframe stays as it
+is. Other sources convert without them. MP4 timed text becomes SubRip, and its cues must match.
 
 **Where a packet sits.** A player reads the file in order. A packet stored minutes after the packets of its time never
 plays at its time. The ffmpeg subtitle remux read each rewritten track from its own input, and with a sparse copied
@@ -3464,15 +3466,21 @@ In a series with Japanese audio and an English dub, the full English subtitle tr
 script uses other words. Such a track can read as a mismatch, and on real files some did. So a mismatch can count as
 unknown:
 
-- When the item's original language is known, from the app or TMDB, a mismatch counts unless the original is another
-  language than the subtitle. So an English original with a Spanish dub keeps the check, and a Japanese series or a
-  dubbed film whose original the file does not carry gets unknown.
+- When the app and TMDB name different original languages, every mismatch counts as unknown. So a wrong original
+  language in the app alone removes no right subtitle beside a dub. The two agree when `decide.content_language()`
+  finds them the same, as for the Original language flag. So two codes of one language, as `nor` and `nob`, agree.
+  The app's Any and Original never make a disagreement with TMDB. When the app's and TMDB's languages differ,
+  `checks.item_languages()` gives a `checks.Split`, and `decide.retag()` reads it as the set of both languages.
+- When the item's original language is known, from the app, from TMDB or from both alike, a mismatch counts unless the
+  original is another language than the subtitle. So an English original with a Spanish dub keeps the check, and a
+  Japanese series or a dubbed film whose original the file does not carry gets unknown.
 - When no original language is known, another main audio language in the file stands in for it. A mismatch then
   counts as unknown when the file carries one.
 
 A mismatch held this way stays in the decision record as unknown, with the reason. It gets no alert, no flag change
 and no removal, because no one can act on it. A match and a timing fix still count, and the dub's own transcript, the
-"Dubtitle" track, still matches. The same rule holds for sidecars and in a conversion.
+"Dubtitle" track, still matches. The same rule holds for sidecars and in a conversion. A conversion whose subtitle
+check runs asks TMDB before the check, and the later steps of the run reuse that answer.
 
 **Forced sidecars.** A sidecar whose name holds the tag `forced`, as `Film.en.forced.srt` or
 `Film.forced.en.srt`, plays as a forced subtitle. Plex shows it by itself under audio in its language. Many such

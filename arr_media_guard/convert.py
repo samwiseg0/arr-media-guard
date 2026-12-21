@@ -430,8 +430,9 @@ def convert_cmd(src, tmp, j, subs, streams=None, captions=(), drop=(), sync=(), 
     split_sync(). Each video track of src then comes from its own input of src, and the other tracks of src from one
     more, which alone gives the chapters, the tags and the attachments. times holds the --timestamps options of the
     audio tracks of src: remux.planned_args() for a Matroska src, kept_times() for any other src. With split, they go
-    to the input of the other tracks. dims maps a video track id to the --display-dimensions of display_dims(). With
-    split, they go to the input of that video track."""
+    to the input of the other tracks. For a Matroska src remux.KEEP_PACKETS keeps each packet, as a remux does. dims
+    maps a video track id to the --display-dimensions of display_dims(). With split, they go to the input of that video
+    track."""
     nice = ["ionice", "-c3", "nice", "-n", "19"]
     if streams is not None:   # no sidecar: they keep the base name, so the player still finds them beside the new file
         return nice + ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src] + [a for s in proof.media_streams(streams) for a in ("-map", f"0:{s['index']}")] \
@@ -447,7 +448,8 @@ def convert_cmd(src, tmp, j, subs, streams=None, captions=(), drop=(), sync=(), 
              for a in ("--track-name", f"{t['id']}:{(t.get('properties') or {}).get('track_name') or ''}")]
     kept = [str(t["id"]) for t in j.get("tracks") or [] if t.get("type") == "subtitles" and t.get("id") not in (None, *drop)]
     skip = (["-s", ",".join(kept)] if kept else ["-S"]) if drop else []   # mkvmerge 92 and 102 warn of each id of -s !N in an MP4
-    argv = nice + ["mkvmerge", "-q", "--disable-lacing", "-o", tmp, *order]   # each frame its own block, with its own stored time
+    keep = remux.KEEP_PACKETS if (j.get("container") or {}).get("type") == "Matroska" else ()
+    argv = nice + ["mkvmerge", "-q", "--disable-lacing", *keep, "-o", tmp, *order]   # each frame its own block, with its own stored time
     shape = lambda keep: [a for i, d in (dims or {}).items() if i in keep for a in ("--display-dimensions", f"{i}:{d}")]
     if own:
         pick = lambda keep: [a for p in zip(names[::2], names[1::2]) if int(p[1].partition(":")[0]) in keep for a in p]   # their --track-name
@@ -1143,7 +1145,7 @@ def held_name(path):
 
 
 def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None, sub=False, known=(), shared=False, source="backfill",
-            outside=False, compare=None):
+            outside=False, compare=None, original=None):
     """Remux a file that is not Matroska, and its sidecar subtitles, into <base>.mkv, under the caller's file lock
     (docs/design.md, "Conversion"). j is its mkvmerge -J probe, st its stat, ids the app's ids of the item. Returns (code,
     result, info, the file's path now). result is "repacked", "would repack: ...", "repack failed: ..." or "skipped, not
@@ -1196,7 +1198,8 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
     the proof leaves it out. Its bytes go beside the new file, see remux.broken_plan(), after the proof and the swap's checks
     and before the rename, so a failed write keeps the original. A failure after that removes each new sidecar, unless
     the undo leaves the new file in place. A dry run writes none, and its result names each one. info["broken"] names
-    each track by its place in the original, with its sidecar.
+    each track by its place in the original, with its sidecar. The role of each track comes from original, the app's
+    name for the item's original language, see decide.classify().
 
     A conversion of --check, source check, keeps the original too, see cli.check(), and so does its queued job, source
     check_job, see cli.check_queue(). The sidecars it muxed go to the kept
@@ -1304,7 +1307,7 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
         what += "".join(f", take out subtitle track {p[1:]}, its text to {n}" for p, n in info["mismatch_text"].items())
     if broken:   # the decision log names each track by its place in the original, and a dry run names each sidecar too
         why = why or said("repack_name_taken", remux.broken_plan(path, broken))
-        facts = {x["i"]: x for x in logs.track_log(decide.classify(j, original=min(known, default=None)))}   # the role and title of the alert's track name
+        facts = {x["i"]: x for x in logs.track_log(decide.classify(j, original=min(decide.codes(original), default=None)))}   # the role and title of the alert's track name
         info["broken"] = {p: {"stream": e["stream"], "lang": e["lang"], "sidecar": e.get("sidecar"), "reused": e.get("reused"),
                               **{k: (facts.get(p) or {}).get(k) for k in ("role", "name", "sdh", "forced")}} for p, e in broken.items()}
         what += "".join(f", take out subtitle track {p[1:]}, its bytes to {os.path.basename(e['sidecar'])}" for p, e in broken.items() if e.get("sidecar"))

@@ -364,6 +364,15 @@ def test_a_tmdb_item_names_its_language_as_codes_reads_it_back(monkeypatch):
     assert [names[c] for c in ("ja", "el", "fj", "sw", "nd", "tk")] == ["Japanese", "Greek", "Fijian", "Swahili", "nde", "tuk"]
 
 
+def test_the_language_alert_names_no_language_for_the_apps_unknown():
+    """The language alert names the app's original language beside English. The app's Unknown names none, so the alert
+    says "the original language", as for an item with no original language."""
+    d = {"tracks": [{"kind": "a", "role": "main", "lang": "fre"}], "wrong_language": True}
+    want = {o: process.file_alerts(d, [], None, o, None, "radarr")[0]["want"] for o in ("Unknown", None, "Japanese", "English")}
+    assert want == {"Unknown": "English or the original language", None: "English or the original language",
+                    "Japanese": "English or Japanese", "English": "English"}
+
+
 def test_no_token_and_no_dll_take_the_copy_of_radarrs_token(monkeypatch):
     """Docker has no Radarr DLL and often no TMDB_TOKEN. TMDB then gets the copy of Radarr's token in the code."""
     sent = []

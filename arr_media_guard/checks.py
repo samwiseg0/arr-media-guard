@@ -1652,12 +1652,20 @@ def langs():
     return LANGS[0]
 
 
+class Split(frozenset):
+    """The original languages of an item whose app and TMDB name different ones, see item_languages()."""
+
+
 def item_languages(original, expected, item=None):
     """The item's languages for decide.retag(): (the app's and TMDB's original languages, TMDB's spoken languages, the
     languages the app lists for the file). item is the metadata context, see apps.movie_item() and apps.episode_item().
-    The app's Unknown and Any name no language, and its Original names none of its own."""
+    The app's Unknown and Any name no language, and its Original names none of its own. The original languages are a
+    Split when the app and TMDB each name one and decide.content_language() finds them different. subtitles.sub_hold()
+    then holds every mismatch."""
     e, listed = expected or {}, [x.get("name") for x in (item or {}).get("languages") or []]
-    return decide.codes(original) | {e.get("original")} - {None}, set(e.get("spoken") or []), \
+    known = decide.codes(original) | {e.get("original")} - {None}
+    split = e.get("original") and original not in ("Any", "Original") and not decide.content_language(original, expected)
+    return Split(known) if split else known, set(e.get("spoken") or []), \
         set().union(*(decide.codes(n) for n in listed if n not in ("Any", "Original")))
 
 

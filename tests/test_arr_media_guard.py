@@ -14871,6 +14871,32 @@ def test_a_conversion_of_a_matroska_source_writes_the_planned_audio_times(overla
     assert list(new["time"]) == list(old["time"]) and new["dd"] == old["dd"]
 
 
+def test_a_conversion_of_a_matroska_source_keeps_the_spaces_of_its_subtitles(mkvs, tmp_path, settings):
+    """By default mkvmerge cuts the spaces at the ends of each line of a text subtitle, and the proof refuses the copy.
+    A Matroska file under another name keeps each subtitle packet, see KEEP_PACKETS."""
+    settings(log=str(tmp_path / "log.jsonl"))
+    (tmp_path / "s.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n there\n\n2\n00:00:03,000 --> 00:00:04,000\nAgain\n")
+    (tmp_path / "s.ass").write_text("[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n"
+                                    "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                                    "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello \nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Again\n")
+    path = tmp_path / "Movie (2000).mp4"
+    REAL_RUN(["mkvmerge", "-q", *hook.KEEP_PACKETS, "-o", str(path), "-S", str(mkvs / "good.mkv"), str(tmp_path / "s.ass"), str(tmp_path / "s.srt")], check=True)
+    packets = lambda f: [REAL_RUN(["ffmpeg", "-v", "error", "-i", str(f), "-map", f"0:s:{n}", "-c", "copy", "-f", "data", "-"], capture_output=True,
+                                  check=True).stdout for n in (0, 1)]
+    old = packets(path)
+    assert old == [b"0,0,Default,,0,0,0,,Hello 1,0,Default,,0,0,0,,Again", b"Hello\r\n thereAgain"], old
+    _, result, info, now = hook.convert("radarr", str(path), REAL_MKVMERGE(str(path)), os.stat(path), True, {}, outside=True, source="check")
+    assert result == "repacked" and now == str(tmp_path / "Movie (2000).mkv"), (result, info)
+    assert packets(now) == old
+
+
+@pytest.mark.parametrize("kind", ["Matroska", "MP4/QuickTime", "AVI", "MPEG transport stream", "MPEG program stream"])
+def test_only_a_matroska_source_converts_with_the_packet_options(kind):
+    argv = hook.convert_cmd("old", "new", {"container": {"type": kind}, "tracks": []}, [])
+    want = ["mkvmerge", "-q", "--disable-lacing", *(hook.KEEP_PACKETS if kind == "Matroska" else ()), "-o", "new", "old"]
+    assert argv[argv.index("mkvmerge"):] == want, argv
+
+
 @pytest.fixture(scope="module")
 def retimed_mkvs(tmp_path_factory):
     """Made-up files whose audio mkvmerge 102 times on its own, as {name: path}: mp3 holds MP3 laced by mkvmerge with
@@ -16159,9 +16185,20 @@ def test_the_notice_of_a_broken_songs_track_in_the_original_language_never_says_
     English subtitles with the track's title."""
     settings(log=str(tmp_path / "log.jsonl"))
     path = broken_film(tmp_path, [{"lang": "eng", "enc": "cp1252", "title": "Songs", "cues": [(1.0, 2.0, "♪ Over the hills ♪", None), (4.0, 5.0, "Un ", "café")]}])
-    _, result, info, _ = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), False, {"app_id": 7}, known={"eng"})
+    _, result, info, _ = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), False, {"app_id": 7}, original="English")
     said = hook.unmarked(hook.texts(hook.unreadable_finding(info["broken"], None, "MP4/QuickTime"), "done", {})[0])
     assert 'The English subtitles (track 1 of the original file, "Songs") can\'t be read as text' in said and "forced" not in said, (result, said)
+
+
+def test_the_notice_of_a_broken_songs_track_takes_its_role_from_the_app_original_alone(tmp_path, settings):
+    """The app names no original language and TMDB names Japanese. A broken Japanese "Songs" track is then forced in the
+    notice, by the app's original language alone. The subtitle check of the conversion gets TMDB's too."""
+    settings(log=str(tmp_path / "log.jsonl"))
+    path = broken_film(tmp_path, [{"lang": "jpn", "enc": "cp1252", "title": "Songs", "cues": [(1.0, 2.0, "♪ Over the hills ♪", None), (4.0, 5.0, "Un ", "café")]}])
+    known = hook.item_languages(None, {"original": "jpn"})[0]
+    _, result, info, _ = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), False, {"app_id": 7}, known=known, original=None)
+    said = hook.unmarked(hook.texts(hook.unreadable_finding(info["broken"], None, "MP4/QuickTime"), "done", {})[0])
+    assert known == {"jpn"} and 'The Japanese forced subtitles (track 1 of the original file, "Songs") can\'t be read as text' in said, (result, said)
 
 
 def test_two_broken_tracks_of_one_language_take_their_numbers(tmp_path, settings):
@@ -17799,9 +17836,9 @@ def test_the_conversion_checks_subtitles_only_where_it_may_fix(env, monkeypatch,
     monkeypatch.setattr(hook, "lid_ready", lambda: True)
     seen = []
     monkeypatch.setattr(hook, "convert", lambda app, path, j, st, apply, ids=None, lock=None, pool=None, force=None, sub=False, known=(), shared=False,
-                        source=None, outside=False, compare=None: seen.append(sub) or ("not_matroska", "skipped, not matroska, test", {}, path))
+                        source=None, outside=False, compare=None, original=None: seen.append((sub, original)) or ("not_matroska", "skipped, not matroska, test", {}, path))
     hook.main([])
-    assert seen == [sub]
+    assert seen == [(sub, "English")]   # the app's original language names the role of a broken track
 
 
 def test_a_late_sidecar_beside_an_mkv_is_written_again_and_its_original_kept(env, monkeypatch, tmp_path):
@@ -18218,6 +18255,69 @@ def test_sub_hold_takes_the_original_first_and_the_other_audio_only_without_one(
     assert hook.sub_hold(ts("eng"), {"jpn", "jap"}, "eng").startswith("the original language is jpn")   # a dub-only file
     assert hook.sub_hold(ts("jpn", "eng"), set(), "eng").startswith("no original language is known, and the file also carries jpn audio")
     assert hook.sub_hold(ts("eng"), set(), "eng") is None and hook.sub_hold(ts("eng", "und"), set(), "eng") is None
+
+
+SPLIT = "the app and TMDB name different original languages, eng and jpn, and the subtitle may translate either"
+
+
+@pytest.mark.parametrize("app, tmdb, lang, held", [
+    ("English", "jpn", "eng", SPLIT),   # the app's original is wrong, and the dub's subtitle reads as a mismatch
+    ("English", "jpn", "jpn", SPLIT),
+    ("English", "eng", "eng", None),   # both name the subtitle's language, so the mismatch counts
+    ("English", None, "eng", None), ("Unknown", "eng", "eng", None),   # one source alone, as in 2.27.2
+    (None, "jpn", "eng", "the original language is jpn, and the subtitle may translate it"),
+    ("Norwegian", "nob", "nor", None),   # two codes of one language agree, see decide.content_language()
+    ("Any", "jpn", "jpn", None), ("Original", "jpn", "jpn", None),   # the app's Any and Original name no language
+    (None, None, "eng", "no original language is known, and the file also carries jpn audio, which the subtitle may translate")])
+def test_sub_hold_holds_a_mismatch_when_the_app_and_tmdb_name_different_originals(app, tmdb, lang, held):
+    """A removal needs the app and TMDB to agree on the original language. The original languages that decide.retag()
+    gets stay the union of both."""
+    ts = hook.arr_decide.classify(sub_probe(audio=(("jpn", True), ("eng", False))))
+    known = hook.item_languages(app, tmdb and {"original": tmdb})[0]
+    assert set(known) == hook.arr_decide.codes(app) | {tmdb} - {None} and isinstance(known, hook.Split) == (held == SPLIT), known
+    assert hook.sub_hold(ts, known, lang) == held
+
+
+@pytest.mark.parametrize("run", ["import", "deep", "recheck", "sub_check", "check"])
+def test_a_wrong_original_language_in_the_app_holds_the_mismatch_in_every_run(env, monkeypatch, run):
+    """The app names English and TMDB Japanese for a film with Japanese and English audio. The English subtitle of
+    another episode reads as a mismatch. Each run that can remove it holds it, see sub_hold()."""
+    env["tmdb"] = dict(TMDB, original="jpn", spoken=["jpn"])
+    env["movies"]["movie/7"].update(originalLanguage={"name": "English"}, runtime=round(talk.DURATION / 60))
+    env["probe"] = sub_probe(("eng", False, {}), audio=(("jpn", True), ("eng", False)))
+    hearing(env, monkeypatch, {"s1": talk.cues(talk.OTHER)})
+    ctx = lambda **k: hook.Ctx("radarr", env["path"], "Film A (1979)", "English", round(talk.DURATION / 60), apply=True, post=False, **k)
+    if run in ("deep", "recheck"):   # process() returns the decision record, and the job's caller logs it
+        rec = hook.process(ctx(mode="deep") if run == "deep" else ctx(mode="sub_check", recheck="import"))
+    else:
+        check_listed(env, monkeypatch)
+        hook.main({"import": [], "check": ["--check", env["path"], "--apply"]}.get(run, ["--backfill", "radarr", "--sub-check", "--apply"]))
+        rec = [x for x in log_lines(env) if "schema" in x][-1]
+    r = rec["subcheck"]["s1"]
+    assert rec["source"] == {"import": "hook", "deep": "deep_analysis", "sub_check": "backfill"}.get(run, run), rec["source"]
+    assert r["verdict"] == "unknown" and r["held"] and r["why"].endswith(f", but {SPLIT}"), r
+
+
+def test_a_conversion_holds_a_mismatch_when_the_app_and_tmdb_disagree(env, monkeypatch, settings, tmp_path):
+    """The conversion asks TMDB before its subtitle check, and the check gets a Split. header() reuses the answer. A
+    sidecar whose words do not match is muxed and stays then, as in the check of a Matroska file."""
+    mp4_import(env, monkeypatch, sidecars=())
+    env["tmdb"], asks, seen, real = dict(TMDB, original="jpn", spoken=["jpn"]), [], [], hook.convert_subs
+    monkeypatch.setattr(hook.arr_meta, "expected_languages", lambda *a, **k: asks.append(a) or env["tmdb"])
+    monkeypatch.setattr(hook, "convert_subs", lambda *a, ready=None: seen.append(a[8]) or (a[3], []))
+    monkeypatch.setattr(hook, "sub_on", lambda source, sub_check=False: True)
+    hook.main([])
+    assert isinstance(seen[0], hook.Split) and seen[0] == {"eng", "jpn"} and len(asks) == 1, (seen, asks)
+    video = tmp_path / "Film A (1979).mp4"
+    video.write_bytes(b"x")
+    (tmp_path / "Film A (1979).en.srt").write_text(srt_text(talk.cues(talk.OTHER)))
+    monkeypatch.setattr(hook, "lid_ready", lambda: True)
+    settings(keep_days=7)
+    monkeypatch.setattr(hook, "sub_verdicts", lambda path, j, items, starts=None, line=True, deep=False, streams=None: {k: {"verdict": "mismatch", "why": "5%", "timing": None} for k in items})
+    for known, verdict in ((seen[0], "unknown"), (set(seen[0]), "mismatch")):
+        subs, info = hook.sidecar_subs(str(video)), {}
+        keep, _ = real(str(video), sub_probe(audio=(("eng", True),)), [], subs, talk.DURATION, False, str(tmp_path), info, known)
+        assert info["subcheck"]["Film A (1979).en.srt"]["verdict"] == verdict and len(keep) == (verdict == "unknown"), info
 
 
 def guarded_film(env, monkeypatch, original, audio):
