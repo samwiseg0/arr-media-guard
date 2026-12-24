@@ -239,6 +239,25 @@ def vobsub_unsized(j, streams):
             f"picture size, and ffmpeg can't read such a track in an MKV")
 
 
+# The plain name of an AVI audio format by its format tag, for the formats mkvmerge's AVI reader refuses
+AVI_AUDIO = {0x06: "A-law", 0x07: "mu-law", 0x22: "TrueSpeech", 0x31: "GSM", 0x42: "G.723.1", 0x75: "Voxware", 0x270: "ATRAC3",
+             0x28f: "G.722", 0x401: "Intel Music Coder", 0x402: "Indeo", 0xf1ac: "FLAC",
+             **dict.fromkeys((0x02, 0x10, 0x11, 0x20, 0x45, 0x61, 0x62, 0x200), "ADPCM"), **dict.fromkeys((0x57, 0x58), "AMR"),
+             **dict.fromkeys((0x0a, 0x160, 0x161, 0x162, 0x163), "WMA")}
+
+
+def unread_audio(j):
+    """[{track, codec, tag}] of each audio track of the AVI file that j describes whose format mkvmerge cannot read
+    (docs/design.md, "Conversion"). mkvmerge -J names such a codec "unsupported (0x0161)", and a remux of the file
+    exits 2. track is its number among the audio tracks, codec its name in AVI_AUDIO or None, and tag its format tag.
+    convert() refuses before the remux."""
+    if (j.get("container") or {}).get("type") != "AVI":
+        return []
+    audio = [t.get("codec") or "" for t in j.get("tracks") or [] if t.get("type") == "audio"]
+    return [{"track": n, "codec": AVI_AUDIO.get(int(m[1], 16)), "tag": m[1]} for n, c in enumerate(audio, 1)
+            if (m := re.fullmatch(r"unsupported \((0x[0-9a-f]+)\)", c))]
+
+
 def cut_lead(t):
     """The indexes of the samples of the mp4.samples() track t that an edit cuts before its first shown sample, where
     the edit starts."""
@@ -1241,6 +1260,7 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
         streams = proof.ff_streams(path)[1]
     except (RuntimeError, ValueError, subprocess.TimeoutExpired) as ex:   # why: the (code, text) of a skip
         streams, why = [], ("repack_unreadable", config.mask(f"ffprobe cannot read it: {ex}")[:200])
+        info["error"] = config.mask(str(ex))
         if damage := proof.damage_of("ffprobe", str(ex)):
             info["damage"] = damage
     else:
@@ -1264,6 +1284,10 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
         why = why or said("repack_score_refused", score_refuses(app, ids["app_id"], old, new))
     if not why and (unsized := vobsub_unsized(j, streams)):   # before the remux and in a dry run too. A failed conversion posts its alert.
         return "repack_failed", f"repack failed: {unsized}", info, path
+    if not why and (unread := unread_audio(j)):   # as above
+        info["unread_audio"] = unread
+        names = " and ".join(f"audio track {x['track']} is " + (f"{x['codec']} ({x['tag']})" if x["codec"] else f"in the format {x['tag']}") for x in unread)
+        return "repack_failed", f"repack failed: {names}, which mkvmerge can't put into an MKV", info, path
     folder, broken = runner.work_dir("convert"), {}
     if not why and not unreadable and any(s.get("codec_name") in proof.TIMED_TEXT for s in streams):
         try:
@@ -1509,6 +1533,7 @@ def convert(app, path, j, st, apply, ids=None, lock=None, pool=None, force=None,
                 vault.kept_write(new, info["kept"], info["file_key"])
             info.update(new_size=size, new_tracks=checks.track_list(new_j))
             return "repacked", "repacked", info, new
+        info["error"] = config.mask(str(ex))   # uncut, for the alert, see report.tool_error()
         stranded = ", the original and the new file both stay for a person" if undo == "stranded" else ""
         return ("repack_source_changed" if isinstance(ex, remux.SourceChanged) else "repack_failed",
                 config.mask(f"repack failed{', the original changed' if isinstance(ex, remux.SourceChanged) else ''}{stranded}: {ex}")[:500], info, path)

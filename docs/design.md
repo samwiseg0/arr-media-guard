@@ -1596,6 +1596,16 @@ ffmpeg's MP4 muxer writes a sample that lasts until the next cue. Each such cue 
 one, and the proof refuses. Cues back to back convert. A made-up track whose muxer fills each gap with an empty sample
 converts too, the shape that libhb/muxavformat.c writes. No HandBrake file was measured.
 
+An AVI audio track whose format mkvmerge cannot read, such as WMA or ADPCM, fails the conversion in the same way, see
+`convert.unread_audio()`. `mkvmerge -J` gives such a track the codec "unsupported (0x0161)", with its format tag, and a
+remux of the file exits 2. The alert names the format and the track. `AVI_AUDIO` holds the plain name of each tag.
+`repack.unread_audio` lists the tracks.
+
+**The error of a tool in an alert.** `report.tool_error()` words it for each alert that quotes one: a failed
+conversion, a failed file repair and an error in the nightly post. The alert names the file, so the path of the file
+goes and the reason stays. A text past the limit ends at a word with "…". `repack.error` and `header_repair.error`
+keep the whole error.
+
 **The remux.** A `.srt` beside the video that starts with its base name is muxed in, with its
 language, forced and hearing-impaired flags from the name. Its text can overrule the name's language,
 and a name with no language takes the text's. A sidecar in a legacy codepage goes in decoded right.

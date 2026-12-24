@@ -8442,6 +8442,7 @@ def test_a_header_repair_that_fails_its_checks_keeps_the_original(mkvs, tmp_path
     j = hook.mkvmerge(str(path))
     _, result, info = hook.repack(str(path), j, os.stat(path), True, hook.header_of(str(path), j))
     assert result.startswith(f"header repair failed: {fault}") and path.read_bytes() == before, result
+    assert f"header repair failed: {info['error']}" == result   # uncut, for the alert
     assert sorted(os.listdir(tmp_path)) == ["log.jsonl", "long.mkv"] or os.listdir(tmp_path) == ["long.mkv"]
 
 
@@ -8557,6 +8558,18 @@ def test_a_failed_header_repair_alerts_and_still_edits(env, monkeypatch):
     assert (rec["outcome"], rec["reasons"][0]) == ("edited", "header_repair_failed") and env["writes"] == []
     assert rec["findings"] == [{"kind": "header", "why": "the size changed from 1000 to 2000 bytes"}]
     assert len([b for m, u, b in env["http"] if m == "POST"]) == 1
+
+
+def test_a_failed_header_repair_gives_the_reason_of_the_tool_without_the_path(env, monkeypatch):
+    """The alert names the file already, so the path in the error of mkvmerge goes, and the whole reason stays."""
+    error = f"mkvmerge exited 2: Error: The file '{env['path']}' could not be opened for reading: open file error."
+    header_issue(env, monkeypatch, result=("header_repair_failed", f"header repair failed: {error}"))
+    hook.main([])
+    rec = decided(env)
+    assert rec["header_repair"]["result"] == f"header repair failed: {error}"
+    (text,) = [e["description"] for m, u, b in env["http"] if m == "POST" for e in b["embeds"]]
+    assert text == ("Couldn't repair the file.\nMkvmerge exited 2: The file could not be opened for reading: open file error.\n"
+                    "The original file was not changed.")
 
 
 def test_a_header_issue_with_real_damage_is_never_repaired(env, monkeypatch):
@@ -10734,7 +10747,7 @@ def damaged_import(env, monkeypatch, signal, repeat=True, message=BAD_READ, refu
                  "audio/video synchronization may have been lost.", None),
     ("ffmpeg", "NAL unit size (0 > 4817).", BAD_READ),
     ("ffmpeg", "partial file", PARTIAL),
-    ("ffprobe", NO_STREAM, None),
+    ("ffprobe", "Invalid data found when processing input", None),
 ])
 def test_a_damaged_source_re_grabs_the_import(env, monkeypatch, signal, line, message):
     """Each damage signal of a conversion deletes the import, re-monitors it and marks the grab failed, after a second
@@ -10746,6 +10759,7 @@ def test_a_damaged_source_re_grabs_the_import(env, monkeypatch, signal, line, me
     assert (rec["outcome"], rec["regrab"]) == ("damaged_source", "regrabbed"), rec
     assert rec["repack"]["damage"] == dict({"read": signal, "fault": fault, "line": line},
                                            **({"refusal": REFUSAL, "stream": 1} if signal == "mkvmerge" else {}))
+    assert signal != "ffprobe" or rec["repack"]["error"] == NO_STREAM   # the alert leaves the path out, and the log keeps it
     assert "skipped_audio" not in rec["repack"]   # the damage alert names the skip, see skipped_audio()
     assert env["writes"] == [("DELETE", "moviefile/11", None), ("PUT", "movie/editor", {"movieIds": [7], "monitored": True}),
                              ("POST", "history/failed/2101", None)]
@@ -12700,7 +12714,9 @@ def test_the_audit_leaves_out_the_error_of_a_gone_file_or_a_dry_run(env):
     gone, dry = error_line("Show M"), error_line("Show N", source="check", apply=False)
     hook_error = {k: v for k, v in error_line("Show P", source="hook", result="error: " + why).items() if k != "apply"}   # as run_job() logs it
     (post,) = post_audit(env, [gone, dry, hook_error], gone=[gone["path"]])
-    assert post["embeds"][0]["description"] == f"**Show P S01E01**: the import check failed: {why[:100]}"
+    assert post["embeds"][0]["description"] == ("**Show P S01E01**: the import check failed: CalledProcessError: Command 'ffprobe' returned non-zero "
+                                                "exit status 1. CalledProcessError: Command 'ffprobe' returned non-zero exit status 1. "
+                                                "CalledProcessError: Command 'ffprobe' returned…")
     assert " broken=0 errors=2 tmdb=" in env["syslog"][-1], env["syslog"]
 
 
@@ -12756,7 +12772,7 @@ def test_the_audit_keeps_one_line_for_a_file_whose_error_reason_has_several_sent
     still gives its file one line."""
     why = "the Sonarr API did not answer. The last try: HTTP Error 503. A day passed, so the import was never checked"
     (post,) = post_audit(env, [error_line("Show P", result="error: " + why)])
-    assert post["embeds"][0]["description"] == f"**Show P S01E01**: the backfill check failed: {why[:100]}"
+    assert post["embeds"][0]["description"] == f"**Show P S01E01**: the backfill check failed: {why}"
 
 
 def test_the_audit_links_each_problem_to_its_item(env, settings):

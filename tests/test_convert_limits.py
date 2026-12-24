@@ -5,6 +5,7 @@ no picture size refuses before the remux. A VobSub track with a size goes to the
 files are made up."""
 import fcntl
 import inspect
+import json
 import os
 import shutil
 import struct
@@ -195,6 +196,75 @@ def test_an_import_with_an_unsized_vobsub_track_alerts_the_refusal(env, monkeypa
     assert rec["outcome"] == "repack_failed" and rec["result"] == f"repack failed: {why}" and env["repacks"] == [] and os.path.exists(mp4), rec
     (text,) = [e["description"] for m, u, b in env["http"] if m == "POST" and "discord" in u for e in b["embeds"] if e["title"] == "Conversion to MKV failed"]
     assert f"Couldn't convert the MP4/QuickTime file to MKV, so the original was kept. A{why[1:]}." in text, text
+
+
+@pytest.fixture(scope="module")
+def odd_avi(tmp_path_factory):
+    """AVI files of 2 seconds: wma.avi with DIV3 video and WMA audio, two.avi with MP3 and then WMA audio, and vorbis.avi, whose
+    audio mkvmerge names in its probe and then refuses in the remux."""
+    if not (shutil.which("ffmpeg") and shutil.which("mkvmerge")):
+        pytest.skip("needs ffmpeg and mkvmerge")
+    d = tmp_path_factory.mktemp("avi")
+    src = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=2", "-f", "lavfi", "-i", "sine=duration=2"]
+    amg.ffmpeg(src + ["-c:v", "msmpeg4", "-vtag", "DIV3", "-c:a", "wmav2", str(d / "wma.avi")], check=True)
+    amg.ffmpeg(src + ["-map", "0", "-map", "1", "-map", "1", "-c:v", "mpeg4", "-c:a:0", "libmp3lame", "-c:a:1", "wmav2", str(d / "two.avi")], check=True)
+    amg.ffmpeg(src + ["-c:v", "mpeg4", "-c:a", "libvorbis", str(d / "vorbis.avi")], check=True)
+    return d
+
+
+WMA = "audio track {} is WMA (0x0161), which mkvmerge can't put into an MKV"
+
+
+def test_an_avi_with_wma_audio_refuses_before_the_remux(odd_avi, tmp_path, settings, monkeypatch):
+    """mkvmerge exits 2 on such a track, so no remux runs, in an apply and in a dry run. The original stays."""
+    settings(log=str(tmp_path / "log.jsonl"))
+    monkeypatch.setattr(hook, "convert_cmd", lambda *a, **k: pytest.fail("a remux ran"))
+    for name, n in (("wma", 1), ("two", 2)):
+        for apply in (True, False):
+            path = tmp_path / f"{name}-{apply}" / "Film W (2001).avi"
+            path.parent.mkdir()
+            shutil.copy(odd_avi / f"{name}.avi", path)
+            code, result, info, now = hook.convert("radarr", str(path), REAL_MKVMERGE(str(path)), os.stat(path), apply, {}, outside=True, source="check")
+            assert (code, result, now) == ("repack_failed", f"repack failed: {WMA.format(n)}", str(path))
+            assert info["unread_audio"] == [{"track": n, "codec": "WMA", "tag": "0x0161"}] and os.listdir(path.parent) == [path.name]
+
+
+def avi_import(env, monkeypatch, src):
+    """An import of a copy of the AVI src under a long name, as mkvmerge probes it. Returns its path."""
+    mp4, _ = mp4_import(env, monkeypatch, sidecars=())
+    avi = os.path.join(os.path.dirname(mp4), "Film A (1979) - A Long Winter Holiday Special With Everyone! [SDTV][WMA 2.0][DivX].avi")
+    os.remove(mp4)
+    shutil.copy(src, avi)
+    env["files"][avi] = json.loads(REAL_RUN(["mkvmerge", "-J", avi], capture_output=True, text=True, check=True).stdout)
+    env["movies"]["moviefile/11"]["path"] = env["movies"]["movie/7"]["movieFile"]["path"] = avi
+    monkeypatch.setenv("radarr_moviefile_path", avi)
+    return avi
+
+
+def failed_alert(env):
+    return next(e["description"] for m, u, b in env["http"] if m == "POST" and "discord" in u for e in b["embeds"] if e["title"] == "Conversion to MKV failed")
+
+
+def test_an_import_of_an_avi_with_wma_audio_names_the_codec_and_the_track(env, monkeypatch, odd_avi):
+    avi = avi_import(env, monkeypatch, odd_avi / "wma.avi")
+    hook.main([])
+    rec = decided(env)
+    assert (rec["outcome"], rec["result"]) == ("repack_failed", f"repack failed: {WMA.format(1)}") and env["repacks"] == [] and os.path.exists(avi), rec
+    assert failed_alert(env) == "The AVI file has **WMA audio (track 1)**, which mkvmerge can't put into an MKV, so the original was kept."
+
+
+def test_an_import_whose_remux_fails_gives_the_whole_reason_without_the_path(env, monkeypatch, odd_avi, tmp_path):
+    """The error is mkvmerge's own, of the file at its long path. The decision log keeps it as mkvmerge wrote it."""
+    avi = avi_import(env, monkeypatch, odd_avi / "vorbis.avi")
+    r = REAL_RUN(["mkvmerge", "-q", "-o", str(tmp_path / "out.mkv"), avi], capture_output=True, text=True)
+    assert r.returncode == 2 and r.stdout.startswith(f"Error: '{avi}' track 1: "), r
+    env["repack_rc"], env["repack_out"] = 2, r.stdout
+    monkeypatch.setattr(hook, "avi_sync", lambda *a: [])   # the env has no packets for it
+    hook.main([])
+    rec = decided(env)
+    assert rec["outcome"] == "repack_failed" and rec["repack"]["warnings"] == r.stdout.strip() and r.stdout.strip() in rec["repack"]["error"], rec
+    assert failed_alert(env) == ("Couldn't convert the AVI file to MKV, so the original was kept. Mkvmerge exited 2: track 1: Invalid Vorbis headers in "
+                                 "AVI audio track.")
 
 
 ASS_BODY = ("ScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,24\n\n[Events]\n"

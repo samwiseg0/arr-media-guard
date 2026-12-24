@@ -388,7 +388,7 @@ def audit_problem(what, r):
         return SKIPPED.get(r.get("outcome"), "the conversion to MKV was skipped")
     if what == "error":   # the check as an alert names it, and the reason from the line's result
         check, why = report.CHECKS.get(r.get("source"), "check").lower(), (r.get("result") or "").removeprefix("error: ")
-        return f"the {check} ran out of time" if why.startswith("OutOfTime:") else f"the {check} failed: {why[:100]}"
+        return f"the {check} ran out of time" if why.startswith("OutOfTime:") else f"the {check} failed: {report.tool_error(why, r.get('path'), 200)}"
     return {"reprobe": "the file couldn't be read again for the check", "further": "a check after the change still finds tracks to change"}[what]
 
 

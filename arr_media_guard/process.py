@@ -479,10 +479,12 @@ def conversion(ctx):
                        **({} if would else {"skipped": f"not Matroska: {container}"})}
     failed = None
     if got == "repack_failed":   # one embed, like a failed flag edit. A skip, a dry run or a changed original posts nothing.
-        failed = {"kind": "repack", "container": container, "why": result.partition(": ")[2][:200],
+        said = lambda text: report.tool_error(text, path)
+        failed = {"kind": "repack", "container": container, "why": said(rec["repack"].get("error") or result.partition(": ")[2]),
+                  **({"unread_audio": u} if (u := rec["repack"].get("unread_audio")) else {}),
                   **({"skipped": s} if (s := rec["repack"].get("skipped_audio")) else {}),
-                  **({"refusals": [x[:200] for x in r]} if len(r := rec["repack"].get("refusals") or []) > 1 else {}),   # each refused stream
-                  **({"causes": c} if (c := report.repack_causes(rec["repack"].get("proof"))) else {})}
+                  **({"refusals": [said(x) for x in r]} if len(r := rec["repack"].get("refusals") or []) > 1 else {}),   # each refused stream
+                  **({"causes": c} if (c := report.repack_causes(rec["repack"].get("proof"), path)) else {})}
     if not would and review:
         convert.convert_list(ctx.app, rec)
     damage = rec["repack"].get("damage")
@@ -929,7 +931,7 @@ def write_findings(ctx):
     code = None if ctx.ended or hr.get("edit") or hr.get("remux") else hr.get("code")   # the edit or subtitle finding names the failure
     if code in ("header_repair_failed", "subtitle_file_may_be_cut"):
         why = hr["result"].partition(": ")[2]
-        found.append({"kind": "header", "why": why[:200]} if code == "header_repair_failed" else {"kind": "cut", "why": why})
+        found.append({"kind": "header", "why": report.tool_error(hr.get("error") or why, ctx.path)} if code == "header_repair_failed" else {"kind": "cut", "why": why})
     if code == "subtitle_overrun_unfixable" and hp.get("unfixable"):   # the alerts name the places before a removal, see report.track_langs()
         rm = rec.get("subremux") or {}
         gone = [*(rm.get("removed") or []), *(rm.get("stripped") or {} if rm.get("done") else [])]   # the remux took both out

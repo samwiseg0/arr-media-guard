@@ -9,7 +9,7 @@ alert kind. A finding the hook acted on holds the action, {"code": its code, **f
 finding code, ACTIONS one per action code, and SUB_LINES one per sentence of a subtitle alert."""
 import fractions, json, os, re, unicodedata
 
-from . import apps, config, content, decide, judge, logs, regrab, subsync
+from . import apps, config, content, decide, judge, logs, regrab, remux, subsync
 
 TENSES = ("planned", "done")
 B, E = "\x02", "\x03"   # the ends of a bold span in the text of a template, see bold()
@@ -119,6 +119,36 @@ def clipped(text, n):
         return head.rsplit("\n", 1)[0] + "\n…"
     head = (head.rsplit(" ", 1)[0] if " " in head else head).rstrip(" ,;:\\")   # a cut escape leaves a lone backslash
     return head + "**" * (head.count("**") % 2) + "…"
+
+
+ERROR_MAX = 400   # characters of an error text in an alert, see tool_error()
+TOOLS = "mkvmerge|mkvextract|mkvpropedit|ffmpeg|ffprobe"
+
+
+def tool_error(text, path, n=ERROR_MAX):
+    """The error text of a run over the file path as an alert says it, in n characters at most, see clipped(). The
+    alert names the file, so the path of the file and of its temp file go. That holds for a path whose start an earlier
+    cut took too. A file beside it goes by its name. mkvmerge prints its one "Error:" line last, so the warnings before
+    it go. Its -J gives the errors as JSON, and their text stays. A timeout names the tool in place of its whole
+    command. The decision log keeps the text as it was."""
+    if m := re.search(rf"Command '\[.*?'({TOOLS})'", text, re.S):
+        return f"{m[1]} did not finish in time"
+    text = re.sub(r"(exited -?\d+: ).*\nError: ", r"\1Error: ", text, flags=re.S)
+    text = re.sub(r'\{\s*"errors": \[\s*"|(\\n)?"\s*\],\s*"warnings": \[.*', "", text, flags=re.S)
+    for p in (remux.repack_tmp(path), path) if path else ():
+        text = re.sub(rf"'?{re.escape(p)}'?(: )?", "", text)
+        head, exited, rest = text.partition(m[0]) if (m := re.search(r"exited -?\d+: ", text)) else ("", "", text)
+        k = next((k for k in range(min(len(p), len(rest)), 3, -1) if rest.startswith(p[-k:])), 0)
+        text = head + exited + (rest[k:].lstrip("':") if k else rest)
+    if path:
+        text = re.sub(rf"{re.escape(os.path.dirname(path))}/(?=[^.])", "", text)
+    text = re.sub(r" ([.,])(?= |$)", r"\1", " ".join(text.split()))
+    return clipped(re.sub(r"(exited -?\d+: )Error: ", r"\1", text).rstrip(" .:"), n)
+
+
+def error_sentence(x):
+    """The error text x of tool_error() as a sentence."""
+    return cap(x) + ("" if x.endswith("…") else ".")
 
 
 def sentences(xs):
@@ -307,19 +337,24 @@ CAUSES = {
 }
 
 
-def repack_causes(rows):
+def repack_causes(rows, path=None):
     """[{refusal, stream, and the facts of CAUSES}] of each proof row of a failed conversion that names the cause of its
-    refusal, see proof.prove(). The refusal is cut as the finding cuts it, so failed_repack() finds it."""
-    return [{"refusal": r["refused"][:200], "stream": r["stream"], **{k: r[k] for k in CAUSES if k in r}}
+    refusal, see proof.prove(). The refusal reads as the finding of the file path has it, see tool_error(), so
+    failed_repack() finds it."""
+    return [{"refusal": tool_error(r["refused"], path), "stream": r["stream"], **{k: r[k] for k in CAUSES if k in r}}
             for r in rows or () if r.get("refused") and any(k in r for k in CAUSES)]
 
 
 def failed_repack(f, t):
     if f.get("note"):   # a conversion that a stopped run left, see convert.pending_recover()
         return f'{cap(f["note"])}.'
+    if f.get("unread_audio"):   # an AVI that no remux ran on, see convert.unread_audio()
+        named = and_list(bold((f'{x["codec"]} audio' if x["codec"] else f'audio in the format {x["tag"]}') + f' (track {x["track"]})')
+                         for x in f["unread_audio"])
+        return f'The {f["container"]} file has {named}, which mkvmerge can\'t put into an MKV, so the original was kept.'
     head, s = f'Couldn\'t convert the {f["container"]} file to MKV, so the original was kept.', f.get("skipped")
     said = {x["refusal"]: CAUSES[k](x) for x in f.get("causes") or () for k in CAUSES if k in x}   # plain words in place of a refusal
-    why = " ".join(said.get(r) or f"{cap(r)}." for r in f.get("refusals") or [f["why"]])   # every refused stream, see convert.convert()
+    why = " ".join(said.get(r) or error_sentence(r) for r in f.get("refusals") or [f["why"]])   # every refused stream, see convert.convert()
     if not s:
         return f'{head} {why}'
     # mkvmerge skipped invalid audio data away from the ends, see proof.skipped_audio()
@@ -483,7 +518,7 @@ FINDINGS = {
     "damage": ("Damaged file", damage),
     "repack": ("Conversion to MKV failed", failed_repack),
     "unreadable": ("Unreadable subtitles", unreadable),
-    "header": ("File repair failed", lambda f, t: f'Couldn\'t repair the file. {cap(f["why"])}. The original file was not changed.'),
+    "header": ("File repair failed", lambda f, t: f'Couldn\'t repair the file. {error_sentence(f["why"])} The original file was not changed.'),
     "cut": ("File may be cut short", lambda f, t: f'{cap(f["why"])}. The file may be cut short, or the subtitles may belong to another version. '
                                                  "Nothing was changed."),
     "frame_rate": ("Variable frame rate", lambda f, t: f'The video has a {bold("variable frame rate")}. {f["off"]:.0%} of the frames checked '

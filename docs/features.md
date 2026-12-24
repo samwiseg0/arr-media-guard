@@ -307,7 +307,8 @@ time, as in the source. In an MP4 with HEVC, MPEG-1 or MPEG-2 video,
 mkvmerge would drop the last frames when a subtitle or audio track ends first. AMG reads such a video on its own, so it keeps
 every frame. An MP4 VobSub track with no picture size (a width or a height of 0) stops the conversion before the
 remux, because ffmpeg
-cannot read such a track in an MKV. The alert says so, and the source file stays. An MP4 subtitle track must hold its
+cannot read such a track in an MKV. The alert says so, and the source file stays. An AVI with audio that mkvmerge cannot
+read, such as WMA, stays too, and the alert names the audio format and the track. An MP4 subtitle track must hold its
 text in UTF-8.
 A track with any line in an older character set, such as Windows-1256, shows as garbage in every player. AMG removes
 it from the MKV and saves its bytes as they are beside the video, as `<name>.<language>.broken-encoding.srt.txt`.

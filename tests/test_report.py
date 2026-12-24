@@ -313,6 +313,13 @@ FINDINGS = [
      "removed and saved beside the file as Film A (1979).eng.broken-encoding.srt.txt. The Polish subtitles (track 5 of the original file) can't "
      "be read as text, so they were removed and saved beside the file as Film A (1979).pol.broken-encoding.srt.txt. The original file is kept at "
      "/k/F.mkv."),
+    ({"kind": "repack", "container": "AVI", "why": "audio track 1 is WMA (0x0161), which mkvmerge can't put into an MKV",
+      "unread_audio": [{"track": 1, "codec": "WMA", "tag": "0x0161"}]}, "Conversion to MKV failed", "amber",
+     "The AVI file has WMA audio (track 1), which mkvmerge can't put into an MKV, so the original was kept."),
+    ({"kind": "repack", "container": "AVI", "why": "x", "unread_audio": [{"track": 1, "codec": "ADPCM", "tag": "0x0002"},
+                                                                         {"track": 3, "codec": None, "tag": "0x5346"}]},
+     "Conversion to MKV failed", "amber", "The AVI file has ADPCM audio (track 1) and audio in the format 0x5346 (track 3), which mkvmerge "
+     "can't put into an MKV, so the original was kept."),
 ]
 
 # (action, the end it gives the title of broken audio, its text). Each text ends with the restore, see restored().
@@ -2058,7 +2065,8 @@ STOPPED = {"findings": {14: "Converting to MKV", 15: "Replacing the file", 16: "
                         32: "Writing the file", 33: "Writing the file", 40: "Writing the file", 41: "Writing the file", 45: "Writing the file",
                         46: "Writing the file", 47: "Writing the file", 48: "Writing the file", 49: "Writing the file", 50: "Writing the file",
                         59: "Writing the file", 62: "Converting to MKV", 63: "Converting to MKV", 64: "Converting to MKV",
-                        65: "Writing the file", 66: "Writing the file", 67: "Writing the file", 68: "Writing the file"},
+                        65: "Writing the file", 66: "Writing the file", 67: "Writing the file", 68: "Writing the file",
+                        70: "Converting to MKV", 71: "Converting to MKV"},
            "actions": {5: "Replacing the file", 8: "Replacing the file", 10: "Replacing the file", 11: "Replacing the file",
                        15: "Replacing the file", 16: "Replacing the file", 19: "Replacing the file"},
            "sub_lines": {1: "Writing the file", 4: "Writing the file", 5: "Writing the file", 6: "Writing the file",
@@ -2428,6 +2436,42 @@ def test_a_title_with_markdown_and_brackets_keeps_its_link_whole(settings):
         assert e["fields"] == [IMPORT, {"name": "​", "value": f"{label} ([Radarr]({MOVIES}/movie/1))\nFoo.mkv", "inline": False}]
     assert h.markdown(f'Two. Lines. {h.link("Dr. Robo S01E01", "http://h/series/dr-robo", "sonarr")}: OK') == \
         "Two.\nLines.\n[Dr. Robo S01E01](http://h/series/dr-robo): OK"   # a link span never breaks at a full stop
+
+
+LONG = "/mnt/media/tv/Kid Show (2001) {tvdb-1}/Specials/Kid Show (2001) - S00E11 - It's a Long Winter Holiday Special! [SDTV][WMA 2.0][DivX].avi"
+TMP = f"{os.path.dirname(LONG)}/{h.CFG.hide_dir}/.{os.path.basename(LONG)}{h.REPACK_TMP.decode()}"
+VORBIS = "track 1: Invalid Vorbis headers in AVI audio track"
+
+
+@pytest.mark.parametrize("text, shown", [
+    (f"mkvmerge exited 2: Error: '{LONG}' {VORBIS}.", f"mkvmerge exited 2: {VORBIS}"),
+    (f"mkvmerge exited 2: Warning: '{LONG}' track 1: x.\nError: '{LONG}' {VORBIS}.", f"mkvmerge exited 2: {VORBIS}"),   # the warnings go
+    (f"mkvmerge exited 2: {f"Error: '{LONG}' {VORBIS}."[-120:]}", f"mkvmerge exited 2: {VORBIS}"),   # an earlier cut took the start of the path
+    (f"mkvmerge exited 2: Error: '{os.path.dirname(LONG)}/Kid Show.en.srt' track 0: x.", "mkvmerge exited 2: 'Kid Show.en.srt' track 0: x"),
+    (f"mkvmerge exited 2: Error: The file '{TMP}' could not be opened for writing: open file error.",
+     "mkvmerge exited 2: The file could not be opened for writing: open file error"),
+    ('mkvmerge exited 2: {\n  "errors": [\n    "The file \'' + LONG + '\' could not be opened for reading: open file error.\\n"\n  ],\n  "warnings": []\n}',
+     "mkvmerge exited 2: The file could not be opened for reading: open file error"),
+    (f"mkvpropedit exited 2: Error: The file '{TMP}' is not a Matroska file or it could not be found.",
+     "mkvpropedit exited 2: The file is not a Matroska file or it could not be found"),
+    (f"mkvextract exited 2: Error: The file '{LONG}' could not be opened for reading: open file error.",
+     "mkvextract exited 2: The file could not be opened for reading: open file error"),
+    (f"ffmpeg exited 183: {LONG}: Invalid data found when processing input", "ffmpeg exited 183: Invalid data found when processing input"),
+    (f"ffmpeg exited 1: Error opening input file {LONG}.\nError opening input files: Permission denied",
+     "ffmpeg exited 1: Error opening input file. Error opening input files: Permission denied"),
+    (str(subprocess.TimeoutExpired(["ionice", "-c3", "nice", "-n", "19", "ffmpeg", "-nostdin", "-i", LONG], 600)), "ffmpeg did not finish in time"),
+    (f"[Errno 28] No space left on device: '{TMP}'", "[Errno 28] No space left on device"),
+    ("the packet data of stream audio 1 (mp3) differ", "the packet data of stream audio 1 (mp3) differ"),
+])
+def test_a_tool_error_in_an_alert_gives_its_reason_without_the_path(text, shown):
+    """The path of a library file filled the alert, so the reason after it was cut. The alert names the file already."""
+    assert h.tool_error(text, LONG) == shown and h.tool_error(h.tool_error(text, LONG), LONG) == shown
+
+
+def test_a_long_tool_error_is_cut_at_a_word():
+    """An error past the limit ends with a whole word and "…", and the sentence gets no full stop after it."""
+    got = h.tool_error("mkvmerge exited 2: " + "unsupported " * 60, LONG)
+    assert got.endswith(" unsupported…") and len(got) <= h.ERROR_MAX and h.error_sentence(got) == f"M{got[1:]}" and h.error_sentence("x") == "X."
 
 
 def test_an_edit_error_keeps_its_reason_after_a_long_path():

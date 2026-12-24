@@ -926,6 +926,7 @@ def repack(path, j, st, apply, hp, edits=()):
         sw.unkeep(path)
         if sw.stop(ex):   # the issue stays, as before the remux
             return "header_not_repaired", "not repaired: the run was stopped. The issue: " + "; ".join(hp["issue"]), info
+        info["error"] = config.mask(str(ex))   # uncut, for the alert, see report.tool_error()
         return "header_repair_failed", config.mask(f"{failed}{', the original changed' if isinstance(ex, SourceChanged) else ''}: {ex}")[:500], info
     finally:
         sw.close(folder)

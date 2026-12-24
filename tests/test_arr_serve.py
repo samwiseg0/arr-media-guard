@@ -916,8 +916,8 @@ def test_the_age_limit_line_of_a_webhook_job_names_the_file_of_its_body(app, mon
         capsys.readouterr()
         h.main(["--audit", kind, "--since", "48h"])
         return [x for x in capsys.readouterr().out.split("\n") if x.startswith(label)]   # the lines of the open problems
-    shown = [f"{label}: the import check failed: the import was never checked. Its last try, at {tried_at(job['time'])}, failed: URLError: <urlopen er"]
-    assert audit() == shown   # the audit cuts the reason, see logs.audit_problem()
+    shown = [f"{label}: the import check failed: the import was never checked. Its last try, at {tried_at(job['time'])}, failed: URLError: <urlopen error refused>"]
+    assert audit() == shown
     app["api"][key] = answer
     monkeypatch.setattr(getattr(h, kind.capitalize()), "item", lambda self, owner, fid: (label, "English", 120, {"guids": []}, False, {}))
     monkeypatch.setattr(h, "process", lambda ctx: {"app": ctx.app, "source": "hook", "path": ctx.path, "result": "no change", "outcome": "no_change",

@@ -1278,15 +1278,16 @@ def proof_bsf(fam, codec):
 # either, so its message must name a data error.
 DAMAGE = {"mkvmerge": (r"This audio track contains \d+ bytes? of invalid data which (?:were|was) skipped", "part of the audio cannot be read"),
           "ffmpeg": (r"NAL unit size|Invalid data found|partial file", "parts of the file cannot be read"),
-          "ffprobe": (r"ffprobe read no stream: .*?(?:Invalid data found|moov atom not found|partial file)", "no track of the file can be read")}
+          "ffprobe": (r"ffprobe read no stream: .*?(Invalid data found|moov atom not found|partial file)", "no track of the file can be read")}
 SKIP_EDGE = 5   # seconds from either end of the file where an mkvmerge skip is end junk, such as zero bytes after the last frame
 
 
 def damage_of(read, text):
     """{"read", "fault", "line"} when text, the output of that read of the original, holds its DAMAGE message, else
-    None. line is the message from its start, without the path before it."""
+    None. line is the message from its start, without the path before it. The group of a DAMAGE pattern marks the start
+    of a message that follows a path."""
     m = re.search(DAMAGE[read][0], text or "")
-    return {"read": read, "fault": DAMAGE[read][1], "line": config.mask(text[m.start():].splitlines()[0])[:200]} if m else None
+    return {"read": read, "fault": DAMAGE[read][1], "line": config.mask(text[m.start(m.lastindex or 0):].splitlines()[0])[:200]} if m else None
 
 
 def invalid_audio(text, j, streams, dur):
