@@ -1063,8 +1063,8 @@ analysis starts. A repair inside the flag edit of a burn-in job replaces the fil
 analysis and whole-file check of the file then take its new inode, size and mtime, so they do not drop.
 
 **Whole-file check job.** Every import queues one, see "Whole-file check". It works like a burn-in job, and
-`runner.follow_up()` runs both. In each group of the queue it runs before the deep analyses, because a subtitle remux of
-a deep analysis replaces the file and drops the job.
+`runner.follow_up()` runs both. In each group of the queue it runs first, before the deep analyses,
+because a subtitle remux of a deep analysis replaces the file and drops the job.
 
 **Crashes and stops.** A job process that dies goes back to the queue, and the third crash drops the job. SIGTERM
 starts no new job, kills each child ffmpeg or mkvmerge, and puts the job back. A job inside mkvpropedit or a re-grab's
@@ -1332,8 +1332,8 @@ the checks need first, the job takes it and runs its checks again.
 Then the job queues the burn-in job, the whole-file check and the deep analysis as `run_job()` does, see
 `queue_after()`. It queues none when an import of the path queued its own while the job ran. The burn-in job and the
 whole-file check carry `check` in their grab fields, so they never re-grab either. A full backfill reads every file
-once more for the whole-file check. The deep analysis names the job in `from`,
-so it waits behind every job a backfill queued. A file whose saved deep analysis still holds gets
+once more for the whole-file check. That check runs before the next job a backfill queued, so the full reads spread
+over the batch. The deep analysis names the job in `from`, so it waits behind every job a backfill queued. A file whose saved deep analysis still holds gets
 none, see `subtitles.sub_cached()`. The alerts the job held for it count as checked again. The
 changes they name still post when `NOTIFICATION_POSTS` lists them. The import check keeps that saved result,
 because a result that asks for nothing never replaces a deeper one that still holds, see

@@ -313,17 +313,18 @@ RECHECK = """instr(job, '"recheck": ')"""   # SQL that is above 0 for a recheck,
 
 def deep_analysis_queued():
     """The names of the jobs of the background queue: the burn-in jobs, see burn_name(), then the deep analyses of
-    imports, then the rechecks, see deep_name(), then the jobs a backfill queued, then the deep analyses those jobs
-    queued. A burn-in job is short and may change what plays, and a deep analysis goes before the rechecks, so a new
-    import's jobs wait behind no batch of rechecks or of a backfill. In each group the whole-file check jobs, see
-    whole_name(), go before the deep analyses. A subtitle remux of a deep analysis replaces the file, which drops the
-    whole-file check, and mkvmerge leaves the zeros out. Then each kind runs the one queued longest ago
+    imports, then the rechecks, see deep_name(), then the jobs a backfill queued with the whole-file checks those jobs
+    queued, then the deep analyses those jobs queued. A burn-in job is short and may change what plays, and a deep
+    analysis goes before the rechecks, so a new import's jobs wait behind no batch of rechecks or of a backfill. In each
+    group the whole-file check jobs, see whole_name(), go first. So the whole-file check of a file of a backfill runs
+    before the next file of the backfill, and the full reads spread over the batch. A subtitle remux of a deep analysis
+    replaces the file, which drops the whole-file check, and mkvmerge leaves the zeros out. Then each kind runs the one queued longest ago
     first. json.dumps() writes a key as "recheck": with a space, and a value that holds the word escapes its quotes, so
     the test matches the key alone, on any SQLite. A deep analysis that a backfill job queued names that job, a job of
     this queue, in "from". A new import of the path replaces it with its own, which has none."""
     return [n for n, in store.read("SELECT name FROM jobs WHERE claimed = 0 AND name LIKE 'deep-analysis-%' "
-                                   f"ORDER BY name NOT LIKE '{BURN_PREFIX}%', {LATER} > 0, {BACKFILL} > 0, {RECHECK} > 0, "
-                                   f"name NOT LIKE '{WHOLE_PREFIX}%', at, name")]
+                                   f"ORDER BY name NOT LIKE '{BURN_PREFIX}%', {LATER} > 0 AND name NOT LIKE '{WHOLE_PREFIX}%', "
+                                   f"{BACKFILL} > 0 OR {LATER} > 0, {RECHECK} > 0, name NOT LIKE '{WHOLE_PREFIX}%', at, name")]
 
 
 def backfill_jobs():

@@ -47,8 +47,9 @@ On a host, leave out `docker exec -it arr-media-guard`.
   `--paths` keeps a pass of its own, so it can queue the file again. `--restart` queues every file again. To hold the
   jobs for a time, see [Pause the background queue](#pause-the-background-queue).
 - A job queues the burned-in subtitle check, the whole-file check and the deep analysis as an import does. The
-  whole-file check reads each file whole, so a full backfill reads the library once more, and it only alerts. The deep
-  analysis waits behind every job a backfill queued. At `SUBTITLES=deep` it takes about 16 minutes per hour of video
+  whole-file check reads each file whole, so a full backfill reads the library once more, and it only alerts. It runs
+  before the next file of the backfill, so these reads spread over the batch. The deep analysis waits behind every job a
+  backfill queued. At `SUBTITLES=deep` it takes about 16 minutes per hour of video
   on a recent CPU, see [design.md](design.md#subtitle-match). A file whose saved deep analysis still holds gets no
   new one. `--selftest` counts these checks as jobs from a backfill, as in
   `background queue: 12 jobs, 9 of them from a backfill (1 file still to check)`.

@@ -2337,6 +2337,39 @@ def test_imports_and_rechecks_go_before_the_jobs_a_backfill_queued(env, monkeypa
     assert hook.deep_analysis_queued() == [later, hook.deep_name(a)]   # the import's own
 
 
+def test_the_whole_file_check_of_a_backfilled_file_runs_before_the_next_file(env, monkeypatch, settings):
+    """Tester 2026-12-23: the whole-file checks of a batch ran in one block after its last file and kept the disks busy.
+    Each one runs before the next file of the backfill. It stays behind the deep analyses of imports and the rechecks,
+    and the deep analyses of the batch stay last."""
+    lists, _ = libraries(env, monkeypatch, settings, {"radarr": ["A.mkv", "B.mkv", "C.mkv"]})
+    a, b, c = lists["radarr"]
+    settings(subtitles="deep")
+    monkeypatch.setattr(hook, "whole_plan", REAL_WHOLE_PLAN)
+    clock = itertools.count(time.time())   # the clock of env stands still, and the queue sorts by the time
+    monkeypatch.setattr(hook.time, "time", lambda: next(clock))
+    follow_ups = lambda path: ({"app": "radarr"}, {"path": path, "tracks": [{"i": "s1"}], "job": hook.deep_name(path)}, dict(INPUTS))
+    whole = hook.queue_whole(*follow_ups(c))   # the check of a file that an earlier batch checked
+    hook.main(["--backfill", "radarr", "--apply", "--paths", a, b])
+    hook.queue_listed("radarr", {"path": env["path"]}, ("Film A (1979)", "English", 120, None, False, {}), recheck="sub_check")
+    deep = queue_analysis(env, c)
+    assert hook.deep_analysis_queued() == [deep, hook.deep_name(env["path"]), whole, hook.deep_name(a), hook.deep_name(b)]
+    order = []
+
+    def run(name, pending, claimed=False):
+        job = hook.job_of(name)
+        kind = "whole" if name.startswith(hook.WHOLE_PREFIX) else "backfill" if job.get("backfill") else "recheck" if job.get("recheck") else \
+            "later" if job.get("from", "").startswith("deep-analysis-") else "deep"
+        order.append((kind, os.path.basename(job["path"])))
+        hook.drop_job(name)
+        if kind == "backfill":
+            hook.queue_deep_analysis(*follow_ups(job["path"]))
+            hook.queue_whole(*follow_ups(job["path"]))
+    monkeypatch.setattr(hook, "background", run)
+    run_worker()
+    assert order == [("deep", "C.mkv"), ("recheck", os.path.basename(env["path"])), ("whole", "C.mkv"), ("backfill", "A.mkv"), ("whole", "A.mkv"),
+                     ("backfill", "B.mkv"), ("whole", "B.mkv"), ("later", "A.mkv"), ("later", "B.mkv")], order
+
+
 def test_a_queue_resumes_where_its_last_run_stopped(env, monkeypatch, settings, capsys):
     """Owner 2026-10-13: a bare backfill keeps its place per instance, as a scan does. Each --limit N --apply queues the
     next N files, a run after the pass queues nothing, and --restart starts a new pass. An --ids run keeps its own
