@@ -55,9 +55,9 @@ def test_a_refused_stop_lets_the_child_end_and_a_thread_reaps_it(refusing):
     assert time.monotonic() - t < 0.3 and p.returncode is None
     assert refusing == [LINE.format(p.pid, "sleep")]
     assert os.getpriority(os.PRIO_PROCESS, p.pid) == 19
-    assert gone(p.pid) and p.returncode == 0
-    time.sleep(0.1)   # the thread runs then() after it reaps
-    assert ended == [1] and ff.LEFT == set()
+    assert gone(p.pid)
+    time.sleep(0.1)   # the thread stores the code and runs then() after it reaps
+    assert p.returncode == 0 and ended == [1] and ff.LEFT == set()
 
 
 def test_a_stop_that_goes_out_kills_and_reaps_the_child():
@@ -122,23 +122,23 @@ def test_a_refused_stop_keeps_the_yield_of_the_whole_file_check(refusing, monkey
     path = tmp_path / "a.mkv"
     path.write_bytes(os.urandom(4 << 20))
     started = []
-    monkeypatch.setattr(ff, "popen", lambda use, argv, **kw: started.append(subprocess.Popen(["sleep", "1"], **kw)) or started[-1])
+    monkeypatch.setattr(ff, "popen", lambda use, argv, **kw: started.append(subprocess.Popen(["sleep", "30"], **kw)) or started[-1])
     monkeypatch.setattr(hook, "WHOLE_ASK", 0)
 
     def ask():
         raise hook.subtitles.Yielded("an import waits")
-    t = time.monotonic()
     with pytest.raises(hook.subtitles.Yielded):
         hook.whole_check(str(path), ask)
-    assert time.monotonic() - t < 0.8
     p, = started
+    assert p.returncode is None and os.path.exists(f"/proc/{p.pid}")   # the check ended first
     assert refusing == [LINE.format(p.pid, "sleep")]
-    assert gone(p.pid) and p.returncode == 0
+    subprocess.run(["kill", str(p.pid)], check=True)   # the refusing fixture covers only this process
+    assert gone(p.pid)
     for _ in range(100):
         if p.stderr.closed:
             break
         time.sleep(0.05)
-    assert p.stderr.closed
+    assert p.stderr.closed and p.returncode == -signal.SIGTERM   # the thread stores the code before it closes the pipe
 
 
 @pytest.fixture

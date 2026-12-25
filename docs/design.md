@@ -31,9 +31,9 @@ only a policy change. A decision has four steps.
 
 - **Language.** The tag is cross-checked with a language the track title names. They agree (1.0),
   the title wins over the tag (0.8), or the tag stands alone (0.6). A track titled "French" and
-  tagged `eng` is French. An audio title drops a word before Dub, Score or Sub, so "UK Dub /
-  Japanese Score" names no language. A heard language that agrees raises the track to 1.0. One that
-  disagrees replaces the language at 0.9.
+  tagged `eng` is French. An audio title drops a word before Score or Sub, so "UK Dub / Japanese
+  Score" names no language. "English Dub" names English. A heard language that agrees raises the
+  track to 1.0. One that disagrees replaces the language at 0.9.
 - **Audio role.** Main, commentary or description ("AD", "DVS"). Only a main track plays first.
   "Commentary", "cmt" or "Comm" in the title makes a track commentary. So does a *notes title*, which has
   "Production Notes", "Trivia", "Info Text", "Fact Track", "Pop-up" or "Easter Eggs", or is just "Notes".
@@ -3047,7 +3047,9 @@ background job in a job process waits for a turn without the gate, so it makes n
 while the gate is free, so a hook job still goes first. A sweep and a background job test the gate with a shared lock,
 so neither looks like a waiting hook job to the other. In a hook job all tracks of a file share 120 seconds, cut to
 the time left less `LID_RESERVE` for the audio samples. With too little time left, or a file under 60 seconds, the
-hook skips detection. No answer leaves the decision as it was.
+hook skips detection. No answer leaves the decision as it was. A run that also hears the windows of the subtitle check
+saves its language answer in the cache first. When the time ends in those windows, the hook takes the answer from the
+cache, see `checks.lid_left()`.
 
 **Yield to an import.** An import that needs a hearing takes a free turn when one exists. No sweep then yields. When
 background sweeps hold every turn, each sweep checks the gate after each pair of windows, about every 4 seconds on a

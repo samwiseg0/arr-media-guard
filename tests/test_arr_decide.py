@@ -201,6 +201,12 @@ def test_the_decision_rules(monkeypatch):
     assert d["tracks"][0]["conf"] == decide.TITLE_WINS and decide.classify(rec(("audio", "eng", "English", True, False, 1, {})))[0]["conf"] == decide.AGREE
     assert decide.title_language("UK Dub / Japanese Score") is None and decide.title_language("国语") == "chi"
     assert decide.title_language("English Subtitles", "s") == "eng" and decide.title_language("English Subtitles") is None
+    # an audio title that names a dub names its language, so an English dub of a Japanese show is sure. The full English
+    # subtitle then goes off, as beside a track titled English.
+    assert decide.title_language("English Dub") == "eng" and decide.title_language("English Dubbed") == "eng"
+    d = decide.decide(rec(("audio", "eng", "English Dub", True, False, 1, {}),
+                          ("subtitles", "eng", "English Closed Captions", True, False, 2, {"tag_number_of_frames": "1500"})), "Japanese")
+    assert (d["undecided"], d["edits"], d["tracks"][0]["conf"]) == (None, [["track:=2", 0, 1]], decide.AGREE), d
     # an und tag takes the language its title names ("English DTS 5.1"), and so does a subtitle. An und "English forced"
     # track that translates sign language stays on under English audio.
     assert decide.classify(rec(("audio", "und", "English DTS 5.1", True, False, 1, {})))[0]["lang"] == "eng"

@@ -343,8 +343,8 @@ def held_changes(app, held, why, flags=frozenset()):
 
 
 # The nightly audit's problems in plain words, per code of cli.audit()
-UNDECIDED = {"untagged_may_be_original": "couldn't decide which audio should play first, because an untagged track may be the original language",
-             "original_missing_bare_tag": "couldn't decide which audio should play first, because no track is in the original language",
+UNDECIDED = {"untagged_may_be_original": "couldn't tell the language of an untagged audio track, so no default track was changed",
+             "original_missing_bare_tag": "couldn't confirm that the audio tagged English is English, so no default track was changed",
              "sparse_full_title": "couldn't decide which subtitles should be on",
              "dense_forced_flag_english_only": "couldn't decide whether the forced English subtitles should be on"}
 DROPPED = {"inv_audio_not_policy_target": "the wrong audio language would play first",

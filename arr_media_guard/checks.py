@@ -1504,6 +1504,18 @@ def lid_cached(path, index, j, words=None):
         return False
 
 
+def lid_left(path, index, j, expect):
+    """The language answer that a stopped lid.py run left in its cache, as lid.py gives it, or None. lid.py saves the
+    answer before it hears the windows of the subtitle check, see lid.jobs(). So a run whose time ends in those windows
+    still counts. It never raises."""
+    try:
+        from . import lid
+        samples = lid.cache_get(os.path.join(config.CFG.state_dir, "lid.sqlite"), path, index, lid.tag(lid.MODEL), decide.duration(j))
+        return samples and dict(zip(("lang", "prob", "why"), lid.combine(samples, expect)), cached=True)
+    except Exception:   # no module, no file, no cache: no answer, as before
+        return None
+
+
 def lid_run(path, index, j, expect, timeout, fresh=False, keep=False, words=None, then=None, yield_to=None, langs=None):
     """One lid.py run on ffmpeg audio stream index. Returns its JSON answer, or {"why": the reason there is none}.
     It runs in its own process group. A timeout or the job's time limit kills the whole group, so no ffmpeg cut
@@ -1622,7 +1634,10 @@ def hear(path, j, d, original, fresh=False, only=None, keep=False, then=None):
             got = {"why": f"no time left of the {max(budget, 0):.0f} seconds detection may take"}
         else:
             t0 = time.monotonic()
-            got = lid_run(path, i, j, [t["tag"], *sorted(decide.codes(original))], left, fresh, keep, then=then)
+            expect = [t["tag"], *sorted(decide.codes(original))]
+            got = lid_run(path, i, j, expect, left, fresh, keep, then=then)
+            if then and "cached" not in got:   # stopped with no answer, maybe in the windows of the subtitle check
+                got = {**got, **(lid_left(path, i, j, expect) or {})}
             then = None   # once: its words are cached then
             spent += time.monotonic() - t0 - got.get("waited", 0)
         out[t["pos"]] = {"lang": got.get("lang"), "prob": got.get("prob"), "why": config.mask(str(got.get("why") or ""))[:200] or None,

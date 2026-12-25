@@ -4358,6 +4358,31 @@ def test_language_detection_unavailable_or_slow_is_no_answer(env, monkeypatch, t
     assert rec["outcome"] == "undecided" and rec["heard"]["a1"]["why"] == "no answer in 120 seconds" and env["mkvpropedit"] == []
 
 
+@pytest.mark.parametrize("saved", ["before the stop", "never"])
+def test_a_language_answer_survives_a_stop_in_the_subtitle_windows(env, monkeypatch, tmp_path, saved):
+    """lid.py saves the language answer, then hears the windows of the subtitle check, and its time ends there. The answer
+    counts. A run that ends before the save gives no answer."""
+    env["movies"]["movie/7"]["originalLanguage"] = {"name": "Spanish"}
+    env["probe"] = copy.deepcopy(BARE_ENG)
+    env["probe"]["tracks"][2]["properties"].update(codec_id="S_TEXT/UTF8", default_track=True)
+    monkeypatch.setattr(hook, "subtitle_cues", lambda path, j, want, full=False, bad=None, empty=None: {p: talk.cues(talk.RIGHT) for p in want})
+
+    def answer(argv):
+        if "--then-words" in argv and saved != "never":
+            hook.arr_lid.cache_put(argv[argv.index("--cache") + 1], env["path"], 0, hook.arr_lid.tag(hook.arr_lid.MODEL), 7200,
+                                   [{"at": at, "speech": 20.0, "lang": "eng", "prob": 0.95} for at in (1800, 3600, 5400)], os.stat(env["path"]))
+        return subprocess.TimeoutExpired(argv, 120)
+    lid(env, monkeypatch, tmp_path, answer)
+    hook.main([])
+    rec = decided(env)
+    assert any("--then-words" in argv for argv, _ in env["lid"]), env["lid"]
+    if saved == "never":
+        assert rec["outcome"] == "undecided" and rec["heard"]["a1"]["why"] == "no answer in 120 seconds", rec
+    else:
+        assert rec["heard"]["a1"] == {"lang": "eng", "prob": 0.95, "why": None, "cached": True, "took": None}, rec["heard"]
+        assert rec["outcome"] == "edited" and rec["edits"] == [["track:=3", 0, 1]], rec
+
+
 def test_the_time_limit_passes_language_detection(env, monkeypatch, tmp_path):
     """The time limit raises OutOfTime, which is no OSError, so nothing between the lock and mkvpropedit can swallow it."""
     with pytest.raises(hook.arr_meta.OutOfTime, match="^stopped after 300 seconds$"):
@@ -12554,7 +12579,7 @@ def post_audit(env, lines, gone=()):
 ENGLISH_FIRST = [("track:=2", 1, "audio switched"), ("track:=1", 0, "audio switched"), ("track:=3", 0, "foreign subtitle off")]
 OFF = {"recheck": {"edits": 0, "invariants": ["inv_only_english_subtitle_off"]}}   # a track problem after the change
 UNDECIDED = {"outcome": "undecided", "result": "undecided", "abstain": "original_missing_bare_tag"}
-NO_ORIGINAL = "couldn't decide which audio should play first, because no track is in the original language"
+NO_ORIGINAL = "couldn't confirm that the audio tagged English is English, so no default track was changed"
 
 
 def test_a_clean_day_posts_no_audit(env):

@@ -71,7 +71,7 @@ nyn nyo nzi osa ota oto paa pag pal pam pap pau peo phi phn pon pra pro raj rap 
 sas sat scn sco sel sem sga sgn shn sid sio sit sla sma smi smj smn sms snk sog son srn srr ssa suk sus sux syc syr
 tai tem ter tet tig tiv tkl tlh tli tmh tog tpi tsi tum tup tut tvl tyv udm uga umb und vai vot wak wal war was wen
 xal yao yap ypk zap zbl zen zgh znd zun zxx zza""".split())
-# Language words a track title may name. A word followed by Dub, Score or Sub names something else: "UK Dub / Japanese Score".
+# Language words a track title may name. In an audio title a word before Score or Sub names something else: "UK Dub / Japanese Score".
 LANGWORDS = {"english": "eng", "anglais": "eng", "ingles": "eng", "inglés": "eng", "french": "fre", "français": "fre", "francais": "fre",
              "indonesian": "ind", "japanese": "jpn", "日本語": "jpn", "korean": "kor", "한국어": "kor", "spanish": "spa", "castellano": "spa",
              "castilian": "spa", "español": "spa", "german": "ger", "deutsch": "ger", "italian": "ita", "italiano": "ita", "portuguese": "por",
@@ -82,7 +82,7 @@ LANGWORDS = {"english": "eng", "anglais": "eng", "ingles": "eng", "inglés": "en
 # The names lang_name() gives in place of mkvmerge's. mkvmerge calls und "Undetermined", and an alert says "untagged".
 # The ALIAS sets of chi and tgl hold more than one word, and the first in order is "cantonese" or "filipino".
 LANG_NAMES = {"und": "untagged", "chi": "Chinese", "tgl": "Tagalog"}
-NOT_SPEECH = re.compile(r"\w+\s+(score|sub\w*|dub\w*)", re.I)   # audio titles: "UK Dub / Japanese Score"
+NOT_SPEECH = re.compile(r"\w+\s+(score|sub\w*)", re.I)   # audio titles: "UK Dub / Japanese Score". "English Dub" names English.
 NOT_SUB_SPEECH = re.compile(r"\w+\s+dub\w*", re.I)                 # subtitle titles keep "English Subtitles"
 # Subtitle titles. "English Signs", "Alien Only", "For Foreign Parts Only" and "Titles Only" are forced. "Songs SDH"
 # is a full track, so SDH, CC or "full" in the title overrides those words. "English (dub)" and "Dubtitle" transcribe the English dub.
