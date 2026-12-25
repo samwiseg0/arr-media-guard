@@ -677,12 +677,9 @@ def relink(app, owner, old, items, target, imports=None):
     item's next rescan or the app's daily housekeeping deletes it (CleanupOrphanedMovieFiles, CleanupOrphanedEpisodeFiles),
     and neither unmonitors anything, because no item points at it. Only an import from a download sets the scene name,
     so it and Radarr's edition go back with PUT moviefile/bulk or episodefile/bulk. The custom formats that the release
-    name gave then stay. The record is judged once it names the new file, read again every 2 s for RELINK_WAIT seconds
-    at most. A record with no scene name takes the name of its original download path instead: the app scores
-    custom formats on the scene name, else that path's name, else the file name (CustomFormatCalculationService). The
-    app must list target and only target for every item, and the custom format score must not drop, else ok is false
-    and info names it in refused. An item that lost its
-    monitored flag gets it back. imports, a backfill's Imports(), sends the import with the other files of the item
+    name gave then stay, see scene_name(). The record is judged once it names the new file, read again every 2 s for
+    RELINK_WAIT seconds at most. The app must list target and only target for every item, and the custom format score
+    must not drop, else ok is false and info names it in refused. An item that lost its monitored flag gets it back. imports, a backfill's Imports(), sends the import with the other files of the item
     that wait. Returns (ok, info)."""
     f = {"path": target, "quality": old.get("quality"), "languages": old.get("languages") or [], "releaseGroup": old.get("releaseGroup") or "",
          "indexerFlags": old.get("indexerFlags") or 0}
@@ -697,9 +694,7 @@ def relink(app, owner, old, items, target, imports=None):
     ok = status == "completed" and list(files.values()) == [target] and len(now) == len(items)
     info = {"import": status, "file_id": next(iter(files)) if ok else None, "listed": sorted(set(files.values()))}
     if ok:
-        kind, keep = apps.ARR[app].file_kind, {k: old[k] for k in ("sceneName", "edition") if old.get(k)}
-        if not keep.get("sceneName") and old.get("originalFilePath"):   # the app keeps it only when it reads as a release name
-            keep["sceneName"] = os.path.splitext(os.path.basename(old["originalFilePath"]))[0]
+        kind, keep = apps.ARR[app].file_kind, {k: v for k, v in (("sceneName", scene_name(old)), ("edition", old.get("edition"))) if v}
         try:
             got = (apps.arr_write(app, f"{kind}/bulk", "PUT", [dict(keep, id=info["file_id"])]) or [{}])[0] if keep else apps.arr(app, f"{kind}/{info['file_id']}")
             info.update(scene_name=got.get("sceneName"), score=[old.get("customFormatScore"), got.get("customFormatScore")])
@@ -787,11 +782,21 @@ def parse_refuses(app, items, names):
     return None
 
 
+def scene_name(old):
+    """The scene name relink() gives the new record of the file that old describes, or "". It is the scene name of old,
+    else the name of its original download path, which only Radarr's API shows. The app scores custom formats on the
+    scene name, else that path's name, else the file name (CustomFormatCalculationService). The apps' API drops a scene
+    name with a space (SceneChecker.IsSceneTitle), so "Show.S01E02.720p.WEB-DL.x264 - GRP" goes back as
+    "Show.S01E02.720p.WEB-DL.x264-GRP". Each other space becomes a dot."""
+    name = old.get("sceneName") or os.path.splitext(os.path.basename(old.get("originalFilePath") or ""))[0]
+    return re.sub(" +", ".", re.sub(" *- *(?=[^ ]+$)", "-", name.strip()))
+
+
 def score_refuses(app, owner, old, new):
     """Why the new file would lose a custom format that scores, or None. The app scores a file on
     its scene name, else its original download path's name, else its file name (CustomFormatCalculationService). A
-    ManualImport keeps no download path, and the bulk PUT keeps a scene name only when it reads as a release with a
-    group (SceneChecker.IsSceneTitle), the old scene name too. Many scene names do not. So the title may change to
+    ManualImport keeps no download path, and the bulk PUT keeps the name of scene_name() only when it reads as a
+    release with a group (SceneChecker.IsSceneTitle). Many names do not. So the title may change to
     the new file name, and the file name always changes. A lost format that scores above 0, or a new one below 0,
     refuses the conversion before the remux, and the item's quality profile gives the scores.
 
@@ -806,12 +811,10 @@ def score_refuses(app, owner, old, new):
     orig = apps.ARR[app].original(owner, old) if old.get("id") else None
     before = old.get("sceneName") or os.path.basename(orig or "") or os.path.basename(old.get("path") or "")
     parse = lambda t: apps.arr(app, "parse?" + urllib.parse.urlencode({"title": t})) or {}
-    def kept(t):   # the bulk PUT keeps a scene name only when it reads as a release with a group (IsSceneTitle)
-        info = (parse(t).get(apps.ARR[app].parsed) or {}) if t else {}
-        return bool(t and "." in t and " " not in t and info.get("releaseGroup")
-                    and ((info.get("quality") or {}).get("quality") or {}).get("name") not in (None, "Unknown"))
-    cand = os.path.splitext(os.path.basename(orig or ""))[0] if apps.ARR[app].film else ""   # relink() sends it on Radarr only
-    after = next((t for t in (old.get("sceneName"), cand) if kept(t)), None) or os.path.basename(new)
+    after = scene_name(old)
+    info = (parse(after).get(apps.ARR[app].parsed) or {}) if "." in after else {}
+    if not info.get("releaseGroup") or ((info.get("quality") or {}).get("quality") or {}).get("name") in (None, "Unknown"):
+        after = os.path.basename(new)   # the bulk PUT drops a scene name that does not read as a release with a group (IsSceneTitle)
     item = apps.arr(app, f"{apps.ARR[app].kind}/{owner}") or {}
     score = {f.get("format"): f.get("score") or 0 for f in (apps.arr(app, f"qualityprofile/{item.get('qualityProfileId')}") or {}).get("formatItems") or []}
     if not any(score.values()):

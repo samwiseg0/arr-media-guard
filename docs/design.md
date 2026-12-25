@@ -2015,7 +2015,10 @@ failure removes the temp file last, after the extras are back, and then the empt
 **The app takes the new file.** A `ManualImport` command names the item. It carries the old record's
 quality, languages, release group and indexer flags, so the app never parses the new name. The file
 is in the item's folder, so the app neither moves nor renames it. The hook puts back the scene name
-and Radarr's edition, because only an import from a download sets them. The apps score custom
+and Radarr's edition, because only an import from a download sets them. The apps' API drops a scene name that has a
+space or no release group. So the hook writes the name with no spaces, see `convert.scene_name()`. The name
+"Show.S01E02.720p.WEB-DL.x264 - GRP" goes back as "Show.S01E02.720p.WEB-DL.x264-GRP". A name with no group is still
+lost, and the custom formats then read the new file name. The apps score custom
 formats on the scene name, else the download path's name, else the file name. Sonarr's API leaves out
 the download path, so the hook reads it from the import history: the row with the record's file id, or
 for a row an older Sonarr wrote with no file id, the row of one of its episodes within 60 seconds of

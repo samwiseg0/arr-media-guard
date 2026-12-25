@@ -11545,8 +11545,8 @@ def test_a_sonarr_import_that_links_one_episode_of_two_is_undone(env, monkeypatc
 @pytest.mark.parametrize("score, ok", [(10, True), (3, False)])
 def test_the_relink_gives_back_a_monitored_flag_the_app_cleared(monkeypatch, score, ok):
     """A ManualImport never unmonitors, but the hook checks anyway: Radarr may run with
-    autoUnmonitorPreviouslyDownloadedMovies on. A scene name Radarr refuses (it has spaces) stays empty. A lower custom
-    format score refuses the new file."""
+    autoUnmonitorPreviouslyDownloadedMovies on. A scene name goes back without its spaces. Radarr still refuses this one,
+    which has no group, and it stays empty. A lower custom format score refuses the new file."""
     movie = {"monitored": True, "movieFile": {"id": 11, "path": "/m/a.mp4"}}
     writes = []
 
@@ -11562,6 +11562,7 @@ def test_the_relink_gives_back_a_monitored_flag_the_app_cleared(monkeypatch, sco
     assert got is ok and info["score"] == [10, score] and info["file_id"] == 12
     assert info.get("refused") == (None if ok else "the custom format score dropped from 10 to 3")
     assert writes[-1] == ("PUT", "movie/editor", {"movieIds": [7], "monitored": True}) and info["remonitored"] == [7]
+    assert ("PUT", "moviefile/bulk", [{"sceneName": "Film.A.1979.1080p", "id": 12}]) in writes
 
 
 @pytest.mark.parametrize("film, lost, refused", [("Film H", "Format A", True), ("Film I", "Format C", False), ("Film J", "Format B", True)])
@@ -15798,6 +15799,31 @@ def test_sonarr_takes_the_original_path_from_its_import_history(monkeypatch, his
     assert titles[0] == before and (why is None) == (history == "none"), (titles, why)
     if why:
         assert why.startswith("the new name changes custom formats that score: lost Format A (+5), the name ") and before in why, why
+
+
+@pytest.mark.parametrize("app", ["radarr", "sonarr"])
+@pytest.mark.parametrize("scene, sent, refused", [
+    ("Show.S01E02.720p.WEB-DL.2CH.x264 - GRP", "Show.S01E02.720p.WEB-DL.2CH.x264-GRP", False),
+    ("Show - S01E02 720p WEB-DL  x264-GRP", "Show.-.S01E02.720p.WEB-DL.x264-GRP", False),
+    ("Show.S01E02.720p.WEB-DL.x264-GRP", "Show.S01E02.720p.WEB-DL.x264-GRP", False),
+    ("Show S01E02 720p WEB-DL x264 GRP", "Show.S01E02.720p.WEB-DL.x264.GRP", True)])
+def test_a_scene_name_with_spaces_keeps_its_custom_formats(monkeypatch, app, scene, sent, refused):
+    """The apps' API drops a scene name with a space, and "x264" (+1) matches only the scene name. The name goes back
+    without its spaces, and the apps keep it when it ends in a release group. So the conversion goes on. With no group
+    the app drops the name, "x264" is lost, and the conversion is refused."""
+    def arr(a, p):
+        if p in ("movie/7", "series/7"): return {"qualityProfileId": 4}
+        if p == "qualityprofile/4": return {"formatItems": [{"format": 1, "score": 1}]}
+        if p == "customformat": return [custom_format(1, "x264", ("ReleaseTitleSpecification", r"[xh][ ._-]?264", False))]
+        title = parse_qs(p.split("?", 1)[1])["title"][0]
+        group = re.search(r"(?<!WEB)-(\w+)$", title)
+        return {"customFormats": [{"id": 1, "name": "x264"}] if "x264" in title else [],
+                hook.ARR[app].parsed: {"releaseGroup": group and group[1], "quality": {"quality": {"name": "WEBDL-720p"}}}}
+    monkeypatch.setattr(hook, "arr", arr)
+    old = {"path": "/lib/Show - S01E02 [WEBDL-720p].mp4", "sceneName": scene, "customFormats": [{"id": 1, "name": "x264"}]}
+    assert hook.scene_name(old) == sent
+    why = hook.score_refuses(app, 7, old, "/lib/Show - S01E02 [WEBDL-720p].mkv")
+    assert (why is not None) == refused and (not why or "lost x264 (+1)" in why), why
 
 
 def custom_format(fid, name, *specs):
