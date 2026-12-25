@@ -132,7 +132,7 @@ def test_a_refused_stop_keeps_the_yield_of_the_whole_file_check(refusing, monkey
     p, = started
     assert p.returncode is None and os.path.exists(f"/proc/{p.pid}")   # the check ended first
     assert refusing == [LINE.format(p.pid, "sleep")]
-    subprocess.run(["kill", str(p.pid)], check=True)   # the refusing fixture covers only this process
+    subprocess.run(["sh", "-c", f"kill {p.pid}"], check=True)   # the refusing fixture covers only this process
     assert gone(p.pid)
     for _ in range(100):
         if p.stderr.closed:
