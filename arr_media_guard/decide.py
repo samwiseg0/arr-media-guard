@@ -1468,11 +1468,11 @@ GAP = 1.0                        # seconds between two output frames that mean l
 NOISE = ("[null @", "Last message repeated", "SEI type", "low_delay flag set incorrectly")
 # libavformat's line for a chapter whose end lies before its start, which RFC 9559 5.1.7.1.4.4 forbids. Every demuxer
 # logs it as it opens such a file, and ffmpeg drops the chapter. A chapter's times hold no frame, so the line is noise.
-# proof.bad_lines() keeps it, so a remux of such a file still fails its read.
+# The checks and proof.bad_lines() leave it out, see chapter().
 CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Chapter end time -?\d+ before start -?\d+")
 # The mov demuxer's line for an MP4 whose chapter reference, the "chap" entry of a tref box, names a track the file
 # lacks. ffmpeg logs it as it opens such a file and reads no chapter from that track. The line names no frame, so it is
-# noise as CHAPTER is. proof.bad_lines() keeps it, so a conversion of such a file still refuses.
+# noise as CHAPTER is.
 QT_CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Referenced QT chapter track not found")
 NO_DECODER = "no decoder found"   # ffmpeg has no decoder for the video track, such as encrypted video (encv)
 # ffmpeg's evidence of an encrypted track: the CENC FourCC of a sample entry, and the key id of a Matroska ContentEncryption

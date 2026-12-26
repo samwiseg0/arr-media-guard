@@ -51,7 +51,6 @@ RESTORED = {"name": "Radarr", "came": ["Film A (1979) HDTV-720p.mp4"], "linked":
 NOTHING_BACK = {"name": "Radarr", "came": [], "linked": True, "own_copy": True, "others": 0, "stayed": "the recycle bin copy changed since its check"}
 LANGS = {"a1": "eng", "a2": "eng", "s1": "eng", "s2": "spa", "s3": "eng"}   # the language of each track place, see report.track_langs()
 IMPORT = {"name": "Check", "value": "Import check", "inline": True}   # the inline field of an alert of an import
-CHAPTER_LINE = "[matroska,webm @ 0x55d0c0a1b2c0] Chapter end time 2553676000000 before start 2553717000000"   # see decide.CHAPTER
 
 # (finding, alert title, color, text in the done tense). LANGS names the track languages.
 # Tracks before a failed flag edit, as runner.flags() gives them, see report.failed_edit()
@@ -701,24 +700,6 @@ SUB_LINES = [
     ({"code": "off", "track": "s2", "ref": "s1", "ref_off": True, "why": "the cues are off", "offsets": [-0.2, -0.3, -0.2, -0.2, -0.3, -0.2, -1.1,
       -1.0, -1.1, -1.1], "unfixed": None}, "The Spanish subtitles (track 2) are out of sync compared with the speech by different amounts in "
      "different parts of the file, between 0.2 s and 1.1 s early. One shift can't fix that, so they were left as they are.", None),
-    # A remux that failed only on ffmpeg's line for an inverted chapter names it. Any other line keeps the plain words.
-    ({"code": "not_retimed", "tracks": ["s1"], "block": {"code": "remux"},
-      "result": f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}"},
-     "The English subtitles (track 1) need new times, but rewriting the file failed. A chapter in the file ends before it starts. The original "
-     "file was not changed.",
-     "The English subtitles (track 1) need new times. --apply would remux the file."),
-    ({"code": "not_retimed", "tracks": ["s1"], "block": {"code": "remux"},
-      "result": f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}\n[matroska,webm @ 0x55d0c0a1b2c0] Read error"},
-     "The English subtitles (track 1) need new times, but rewriting the file failed. The original file was not changed.",
-     "The English subtitles (track 1) need new times. --apply would remux the file."),
-    ({"code": "not_retimed", "tracks": ["s1"], "block": {"code": "remux"}, "result": f"subtitle remux failed: ffmpeg exited 1: {CHAPTER_LINE}"},
-     "The English subtitles (track 1) need new times, but rewriting the file failed. The original file was not changed.",
-     "The English subtitles (track 1) need new times. --apply would remux the file."),
-    ({"code": "garbled", "tracks": ["s2"], "repair": True, "flags_off": True, "result": f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}",
-      "block": {"code": "remux"}, "hardlinked": False},
-     "The Spanish subtitles (track 2) show garbled characters, but rewriting the file failed. A chapter in the file ends before it starts. The "
-     "original file was not changed.",
-     "The Spanish subtitles (track 2) show garbled characters. --apply would remux the file."),
 ]
 
 def test_every_template_has_a_golden():
@@ -1527,7 +1508,6 @@ def test_a_marker_that_a_failed_post_dropped_after_the_claim_is_new(posted, monk
     assert rerun(REFUSED) == ["sent"] and list(h.store.items("alert").values()) == [hashlib.sha1(h.reason(REFUSED, decision()).encode()).hexdigest()]
 
 
-CHAPTER_FAILED = f"subtitle remux failed: ffmpeg exited 0: {CHAPTER_LINE}"   # a rewrite that failed on an inverted chapter only
 AVI_LOST = "stream audio 1 (mp3) holds 9 packets in the new file, 11 in the original"
 PS_LOST = "stream video 0 (mpeg1video) holds 9 packets in the new file, 10 in the original"
 
@@ -1539,22 +1519,14 @@ PS_LOST = "stream video 0 (mpeg1video) holds 9 packets in the new file, 10 in th
      f'{{"causes": [{{"refusal": "{AVI_LOST}", "riff_tail": {{"bytes": 356, "packets": 1}}, "stream": "audio 1"}}], "why": "{AVI_LOST}"}}'),
     ({"kind": "repack", "container": "MPEG program stream", "why": PS_LOST, "causes": [{"refusal": PS_LOST, "stream": "video 0", "header_repeat": 12}]},
      f'{{"why": "{PS_LOST}"}}', f'{{"causes": [{{"header_repeat": 12, "refusal": "{PS_LOST}", "stream": "video 0"}}], "why": "{PS_LOST}"}}'),
-    ({"kind": "subtiming", "lines": [{"code": "not_retimed", "tracks": ["s3", "s1"], "result": CHAPTER_FAILED}, dict(OFF_S1["lines"][0], track="s5")]},
-     '[{"code": "not_retimed", "tracks": ["s1", "s3"]}, {"code": "off", "ref": null, "track": "s5"}]',
-     '[{"cause": "chapter", "code": "not_retimed", "tracks": ["s1", "s3"]}, {"code": "off", "ref": null, "track": "s5"}]'),
-    ({"kind": "submatch", "lines": [{"code": "garbled", "tracks": ["s2"], "repair": True, "flags_off": True, "result": CHAPTER_FAILED,
-                                     "block": {"code": "remux"}}]},
-     '[{"code": "garbled", "tracks": ["s2"]}]', '[{"cause": "chapter", "code": "garbled", "tracks": ["s2"]}]'),
     # no cause in the words: the reason of 2.26.2
     ({"kind": "repack", "container": "AVI", "why": AVI_LOST}, f'{{"why": "{AVI_LOST}"}}', None),
-    ({"kind": "subtiming", "lines": [{"code": "not_retimed", "tracks": ["s1"], "result": f"{CHAPTER_FAILED}\n[matroska,webm @ 0x55d0c0a1b2c0] Read error"}]},
-     '[{"code": "not_retimed", "tracks": ["s1"]}]', None),
-    ({"kind": "submatch", "lines": [dict(STAYS, gone=True, result=CHAPTER_FAILED)]}, '[{"code": "stays", "track": "s1"}]', None)])
+    ({"kind": "subtiming", "lines": [{"code": "not_retimed", "tracks": ["s1"], "result": "subtitle remux failed: ffmpeg exited 0: [matroska,webm @ 0x55d0c0a1b2c0] Read error"}]},
+     '[{"code": "not_retimed", "tracks": ["s1"]}]', None)])
 def test_an_alert_that_names_a_new_cause_posts_once_more(posted, f, old, new):
-    """Owner 2026-12-06: a file whose alert now names the cause of a refused conversion or of a failed rewrite posts
-    once more with those words. old is the reason that 2.26.2 gave the finding, so the marker of its alert holds it. A
-    finding whose words name no cause keeps that reason, so it stays quiet. A stays sentence of the same failed rewrite
-    names no chapter."""
+    """Owner 2026-12-06: a file whose alert now names the cause of a refused conversion posts once more with those words.
+    old is the reason that 2.26.2 gave the finding, so the marker of its alert holds it. A finding whose words name no
+    cause keeps that reason, so it stays quiet."""
     assert h.reason(f, decision()) == (new or old)
     h.store.add("alert", hashlib.sha1(f'{f["kind"]}|{REFUSED_PATH}|7'.encode()).hexdigest(), hashlib.sha1(old.encode()).hexdigest())
     assert [rerun(f), rerun(f)] == ([["sent"], ["already sent"]] if new else [["already sent"]] * 2)

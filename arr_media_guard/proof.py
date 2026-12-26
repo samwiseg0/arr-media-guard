@@ -258,10 +258,12 @@ class ReadFailed(RuntimeError):
 def bad_lines(stderr):
     """The lines of the stderr of an ffmpeg read with -v error that show a failed read. ffmpeg decodes a few frames of
     each stream while it opens a file, and a decoder may complain there: "[mp3float @ ..] Header missing", "[h264 @ ..]
-    decode_slice_header error". ffprobe says the same, and the packets still read. Any other line is a failed read."""
-    return [line for line in stderr.splitlines() if line.strip() and not re.match(r"\[(\w+) @ 0x[0-9a-f]+\]|\s+Last message repeated", line)
+    decode_slice_header error". ffprobe says the same, and the packets still read. A line about a chapter names no packet,
+    see decide.chapter(). Any other line is a failed read."""
+    return [line for line in stderr.splitlines() if not decide.chapter(line) and (
+            line.strip() and not re.match(r"\[(\w+) @ 0x[0-9a-f]+\]|\s+Last message repeated", line)
             or re.match(r"\[(matroska|mov|avi|mpegts|asf|mpeg|flv|webm|ipod|mp4|srt|framemd5|in#|out#|filter_units|aac_adtstoasc|"
-                        r"h264_mp4toannexb|pcm_rechunk)\b", line)]
+                        r"h264_mp4toannexb|pcm_rechunk)\b", line))]
 
 
 SPU_TICK = 1024 / 90000   # seconds of one unit of the delay of a VobSub control sequence

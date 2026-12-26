@@ -313,8 +313,7 @@ counted, and a track that the time left did not read drops out. A path in a work
 line are new in each run, so the reason leaves them out, see `report.PER_RUN`. Some reasons are prose, as the refusal text
 of a conversion, the text of a failed header repair and the line of a damaged file. A release that rewords such a text
 posts each of those files again on its next rerun. The cause that a refused conversion names, see "The cause of a
-refusal in plain words", is a fact of its reason. So is the cause of a failed rewrite that a subtitle sentence names,
-see "An inverted chapter". A file whose alert gains such a cause posts once more on its next rerun. A finding with no cause
+refusal in plain words", is a fact of its reason. A file whose alert gains such a cause posts once more on its next rerun. A finding with no cause
 keeps its reason, so no other file posts again. A marker of 2.23.1 or older holds no reason. It counts as the same
 reason and takes the reason of the rerun, so an upgrade posts no old problem again. A failed post drops the marker
 only while it holds the reason of that post. So a reason that another process sent stays, and the old reason may post
@@ -361,7 +360,7 @@ no fix tried shows Check alone. A held alert keeps the fields the import gave it
 `report.fix_post()`. A test fails when a finding kind, action code or sentence code has no step.
 
 **Plain words.** A subtitle remux that failed reads "rewriting the file failed" in the alert, see `report.remux_why()`,
-and ends with "The original file was not changed." An inverted chapter adds its cause, see "An inverted chapter". A failed header repair and a failed garbled-text repair end with the
+and ends with "The original file was not changed." A failed header repair and a failed garbled-text repair end with the
 same sentence. The decision line keeps its error in `subremux.result`. A skip keeps its own reason, such as low space or
 a second hard link. A timing alert of an apply with a sentence of a failed remux has the title "Rewrite failed", and
 that sentence comes first, see `report.failed_write()`. A skip and a dry run keep "Subtitles out of sync".
@@ -607,21 +606,19 @@ such a chapter when it opens the file and logs `[matroska,webm @ 0x..] [error] C
 before any frame. Every demuxer logs the same text. A chapter's times hold no frame, so the line is no playback error.
 The windows, the audio samples and the read pass of the whole-file check leave it out, see `decide.CHAPTER`. Only the
 whole line matches, so any other demuxer line still counts. A HandBrake 0.10.2 episode held such a chapter, and up to
-2.26.1 its clean video read as "broken at 3 of 3 places checked". The proof of a remux keeps the line, see
-`proof.bad_lines()`, so a subtitle rewrite of such a file still fails and the file stays as it is. When that line is
-the only error of the failed rewrite, the alert adds "A chapter in the file ends before it starts." after "rewriting
-the file failed", see `report.chapter_failed()`. A timing and a garbled-text sentence add the cause to their reason,
-see `report.CAUSE_LINES`, so a file that got the alert before posts once more on its next rerun.
+2.26.1 its clean video read as "broken at 3 of 3 places checked". The proof of a conversion and of a subtitle rewrite
+leaves the line out too, see `proof.bad_lines()`. It still compares every packet, and mkvmerge writes the chapter to the
+new file with the same times.
 
 **A chapter reference to a missing track.** An MP4 can point the `chap` entry of a track's `tref` box at a QuickTime
 chapter track. When the file lacks that track, the mov demuxer logs `[mov,mp4,m4a,3gp,3g2,mj2 @ 0x..] [error]
 Referenced QT chapter track not found` as it opens the file. It then reads no chapter from that track. The line
 names no frame, so the windows, the audio samples and the read pass leave it out too, see `decide.QT_CHAPTER` and
 `decide.chapter()`. Only the whole line matches. Up to 2.27.0 the video of such a playable file read as "broken at 3
-of 3 places checked", so the file re-grabbed. The proof keeps
-the line, see `proof.bad_lines()`. AMG cannot prove the chapters of the copy, so the conversion of such a file still
-refuses, and its alert names ffmpeg's line. The video check saves no result, so no older verdict gets a recheck. A
-file that an older version deleted is gone, and the app keeps its grab marked as failed.
+of 3 places checked", so the file re-grabbed. The proof leaves the line out too, see `proof.bad_lines()`, so such a file
+converts to MKV. Every other line of a demuxer still refuses the conversion. The video check saves no result, so
+no older verdict gets a recheck. A file that an older version deleted is gone, and the app keeps its grab marked as
+failed.
 
 Each window logs the steps between its frames in `steps`. The check holds the steps of the three windows against
 their median, as the header repair does. See "A variable frame rate" under "Header repair". Here a step of a whole

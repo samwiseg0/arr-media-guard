@@ -9022,16 +9022,53 @@ def test_an_inverted_chapter_is_no_playback_error(inverted, tmp_path, settings):
     assert certain and certain.startswith("the video is broken at 2 of 3 places checked"), (certain, fields)
 
 
-def test_a_subtitle_rewrite_of_a_file_with_an_inverted_chapter_still_fails(sync_mkv, tmp_path, settings):
-    """proof.bad_lines() keeps the chapter line that the checks leave out. So the read of the moved tracks fails, and
-    the original stays as it was."""
+def whole(src, new, proof, seconds):
+    """Asserts that new holds every video and audio packet of src and plays for seconds. The packet counts and the hash
+    of the bytes of each stream come from ffmpeg, and the rows of proof must match them. ffmpeg decodes new to its end
+    and prints no line but one about a chapter, see decide.chapter()."""
+    def packets(p):
+        run = lambda *a: REAL_RUN([*a], capture_output=True, text=True, check=True).stdout.splitlines()
+        n = run("ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets", "-of", "csv=p=0", str(p))
+        return ([x for x in n if x.startswith(("video,", "audio,"))],
+                run("ffmpeg", "-nostdin", "-v", "error", "-i", str(p), "-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "streamhash", "-"))
+    old, got = packets(src), packets(new)
+    assert got == old and len(old[0]) == len(old[1]) == 2, (old, got)
+    rows = [f"{p['stream'].split()[0]},{p['count']}" for p in proof if p["match"] is True and not p["stream"].startswith("subtitle")]
+    assert rows == old[0], (old, proof)
+    r = REAL_RUN(["ffmpeg", "-nostdin", "-v", "error", "-progress", "-", "-i", str(new), "-map", "0:v", "-map", "0:a", "-f", "null", "-"],
+                 capture_output=True, text=True)
+    end = dict(x.split("=", 1) for x in r.stdout.splitlines() if "=" in x)   # the last report of the decode
+    assert r.returncode == 0 and all(map(hook.arr_decide.chapter, r.stderr.splitlines())), r.stderr
+    assert end["progress"] == "end" and f"video,{end['frame']}" == old[0][0] and int(end["out_time_us"]) >= seconds * 1_000_000, end
+
+
+def chapters(path):
+    return REAL_RUN(["mkvextract", str(path), "chapters", "-"], capture_output=True, text=True, check=True).stdout
+
+
+def test_a_conversion_of_a_file_with_an_inverted_chapter_is_whole(inverted, tmp_path, settings):
+    """The proof leaves out ffmpeg's line for that chapter, as the checks do, and compares every packet of both tracks.
+    The new file keeps the chapter as it was."""
+    settings(log=str(tmp_path / "log.jsonl"))
+    path = film_path(tmp_path)
+    shutil.copy(inverted / "clean.mkv", path)
+    _, result, info, new = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), True, {"app_id": 7})
+    assert result == "repacked" and chapters(new) == chapters(inverted / "clean.mkv") and "00:00:39.676" in chapters(new), (result, info)
+    whole(inverted / "clean.mkv", new, info["proof"], 80)
+
+
+def test_a_subtitle_rewrite_of_a_file_with_an_inverted_chapter_is_whole(sync_mkv, tmp_path, settings):
+    """The read of the moved track and the proof leave out ffmpeg's line for that chapter. The subtitles move 1 s earlier,
+    and the video, the audio and the chapter stay as they were."""
     (tmp_path / "ch.xml").write_text(INVERTED)
-    path = str(tmp_path / "f.mkv")
+    path, src = str(tmp_path / "f.mkv"), tmp_path / "src.mkv"
     REAL_RUN(["mkvmerge", "-q", "-o", path, "--chapters", str(tmp_path / "ch.xml"), str(sync_mkv / "f.mkv")], check=True)
+    shutil.copy(path, src)
     settings(keep_days=0)
-    before = open(path, "rb").read()
-    _, result, _ = hook.resub(path, REAL_MKVMERGE(path), os.stat(path), True, {2: {"rate": "1/1", "offset": 1.0}})
-    assert result.startswith("subtitle remux failed: ") and CHAPTER_LINE in result and open(path, "rb").read() == before, result
+    _, result, info = hook.resub(path, REAL_MKVMERGE(path), os.stat(path), True, {2: {"rate": "1/1", "offset": 1.0}})
+    assert result == "subtitles remuxed" and chapters(path) == chapters(src) and "00:00:39.676" in chapters(path), (result, info)
+    assert hook.subtitle_cues(path, REAL_MKVMERGE(path), {"s1"})["s1"][0][:2] == (1.0, 2.5)
+    whole(src, path, info["proof"], 40)
 
 
 QT_LINE = "Referenced QT chapter track not found"   # ffmpeg's line for a chapter reference to a missing track, see decide.QT_CHAPTER
@@ -9079,18 +9116,39 @@ def test_a_chapter_reference_to_a_missing_track_is_no_playback_error(qt_chapter,
     assert certain and certain.startswith("the video is broken at 2 of 3 places checked"), (certain, fields)
 
 
-def test_the_conversion_of_an_mp4_with_a_chapter_reference_to_a_missing_track_still_refuses(qt_chapter, tmp_path, settings):
-    """proof.bad_lines() keeps the line that the checks leave out, so the conversion refuses and the original stays
-    as it was. The alert gives ffmpeg's line."""
+def test_the_proof_leaves_out_only_the_lines_about_a_chapter():
+    """proof.bad_lines() gives no line for the two lines of decide.chapter(), with or without their level tag. Another
+    line of the same demuxer still shows a failed read, and so does a longer line."""
+    qt = f"[mov,mp4,m4a,3gp,3g2,mj2 @ 0x580ae9dda300] {QT_LINE}"
+    chap = f"[matroska,webm @ 0x579c] {CHAPTER_LINE}"
+    noise = "\n".join((qt, chap, qt.replace("] ", "] [error] "), chap.replace("] ", "] [error] ")))
+    assert hook.bad_lines(noise) == []
+    for line in ("[mov,mp4,m4a,3gp,3g2,mj2 @ 0x580ae9dda300] stream 1, offset 0x20: partial file", "[matroska,webm @ 0x579c] Read error",
+                 f"{qt} again", f"{chap} again"):
+        assert hook.bad_lines(f"{noise}\n{line}\n") == [line], line
+
+
+def test_an_mp4_with_a_chapter_reference_to_a_missing_track_converts_whole(qt_chapter, tmp_path, settings):
+    """The proof leaves out ffmpeg's line for that reference, as the checks do, and compares every packet of both tracks."""
     settings(log=str(tmp_path / "log.jsonl"))
     path = film_path(tmp_path)
     shutil.copy(qt_chapter / "bad.mp4", path)
+    _, result, info, new = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), True, {"app_id": 7})
+    assert result == "repacked" and hook.mkvmerge(new)["container"]["type"] == "Matroska", (result, info)
+    whole(qt_chapter / "bad.mp4", new, info["proof"], 60)
+
+
+def test_a_damaged_mp4_with_a_chapter_reference_to_a_missing_track_still_refuses(qt_chapter, tmp_path, settings):
+    """The random bytes fail the read of the proof, so the original stays as it was. The reason names that damage and
+    never the chapter reference."""
+    settings(log=str(tmp_path / "log.jsonl"))
+    path = film_path(tmp_path)
+    shutil.copy(qt_chapter / "damaged.mp4", path)
     before = path.read_bytes()
     _, result, info, new = hook.convert("radarr", str(path), hook.mkvmerge(str(path)), os.stat(path), True, {"app_id": 7})
-    assert re.fullmatch(rf"repack failed: ffmpeg did not read Film \(2020\)\.mkv cleanly: \[mov,mp4,m4a,3gp,3g2,mj2 @ 0x[0-9a-f]+\] {QT_LINE}", result), result
+    assert re.match(r"repack failed: ffmpeg did not read \S.* cleanly: ", result) and "Invalid data found when processing input" in result, result
+    assert QT_LINE not in result and info["damage"]["fault"] == "parts of the file cannot be read", (result, info)
     assert (new, path.read_bytes() == before, os.listdir(path.parent)) == (str(path), True, [path.name]), (new, info)
-    said = hook.FINDINGS["repack"][1]({"container": "MP4/QuickTime", "why": result.partition(": ")[2]}, "done")
-    assert said == f"Couldn't convert the MP4/QuickTime file to MKV, so the original was kept. F{result.partition(': f')[2]}.", said
 
 
 def test_a_read_cap_stop_with_no_error_is_no_sign_of_damage(mkvs, tmp_path, monkeypatch, settings):

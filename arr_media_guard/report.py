@@ -733,8 +733,8 @@ def posts(f, rec=None):
 # frames no read counted in the time left drops out of its tracks, see remux.cover_tracks(). Some facts are prose, as
 # the "why" of a refused conversion or a failed header repair, and the "line" of a damaged file. A release that
 # rewords such a text posts each of those files again on its next rerun. The cause of a refused conversion that the
-# alert names is a fact too, see repack_causes(), and so is the cause of a failed rewrite that a subtitle sentence
-# names, see CAUSE_LINES. A file whose alert gains a cause posts once more. A finding with no cause keeps its reason.
+# alert names is a fact too, see repack_causes(). A file whose alert gains a cause posts once more. A finding with no
+# cause keeps its reason.
 # The reason of a read-only edit finding adds its planned edits, so the same plan posts once, and a new plan posts again,
 # see reason(). A failed edit keeps the error alone, as in 2.27.0, so an upgrade posts no failed edit again.
 REASONS = {"language": ("want", "has"), "runtime": ("runs", "listed"), "duration": ("why",), "episode": ("imported", "said", "title", "names"),
@@ -745,9 +745,6 @@ REASONS = {"language": ("want", "has"), "runtime": ("runs", "listed"), "duration
 # The facts of a subtitle sentence that name its cause: its code and its subtitles. Its times and scores shift a little
 # from run to run, as the offsets that a deep analysis finds after the import's.
 LINE_REASON = ("code", "track", "tracks", "name", "ref")
-# The codes of the subtitle sentences that name the cause of a failed rewrite, see fix_failed(). reason() adds that
-# cause as "cause". A cover sentence names it too, and it stays out of the reason as what AMG did.
-CAUSE_LINES = ("not_retimed", "garbled")
 # A path in a work folder of runner.work_dir() and the address in an ffmpeg log line. Both are new in each run, and an
 # error text can hold them, as a timeout that names the ffmpeg command of a proof. reason() leaves them out.
 PER_RUN = re.compile(r"/\.[a-z]+-[a-z0-9_]{8}[^\s'\",:\\]*| @ 0x[0-9a-f]+")
@@ -755,8 +752,8 @@ PER_RUN = re.compile(r"/\.[a-z]+-[a-z0-9_]{8}[^\s'\",:\\]*| @ 0x[0-9a-f]+")
 
 def reason(f, rec):
     """The reason of the alert of finding f of rec, as JSON text, see logs.alert(): the facts of REASONS, or of
-    LINE_REASON for each sentence of a subtitle finding, with the cause of CAUSE_LINES. A sentence of a fix, see
-    logged(), and the cover sentence stay out, as what AMG did. A subtitle goes by its place in the file after the run,
+    LINE_REASON for each sentence of a subtitle finding. A sentence of a fix, see logged(), and the cover sentence stay
+    out, as what AMG did. A subtitle goes by its place in the file after the run,
     as tells() names it, so the rerun over the file a remux left finds the same reason. An unreadable notice names its
     tracks only, see REASONS. A content finding of a run whose TMDB read failed gives None. The language signal is then
     unknown, and the runtime signal can score where TMDB's runtime put it in doubt, so its signals differ from those of
@@ -769,8 +766,7 @@ def reason(f, rec):
     at = lambda p: f"s{number(p, langs)}" if isinstance(p, str) and re.fullmatch(r"s\d+", p) else p
     order = lambda xs: sorted(xs, key=lambda x: json.dumps(x, sort_keys=True))
     if "lines" in f:
-        facts = order(dict({k: order(at(p) for p in x[k]) if k == "tracks" else at(x[k]) for k in LINE_REASON if k in x},
-                           **({"cause": "chapter"} if x["code"] in CAUSE_LINES and chapter_failed(x.get("result")) else {}))
+        facts = order({k: order(at(p) for p in x[k]) if k == "tracks" else at(x[k]) for k in LINE_REASON if k in x}
                       for x in f["lines"] if not logged(x) and x["code"] != "cover")
     else:
         facts = {k: f[k] for k in REASONS.get(f["kind"], ()) if k in f}
@@ -897,19 +893,11 @@ def cover_line(x, t=None):
 
 def fix_failed(result):
     """The end of a sentence on a fix that a remux did not make: ", but the fix failed, because" and its reason, see
-    remux_why(), or ", but rewriting the file failed". The cause of chapter_failed() follows as a sentence of its own."""
+    remux_why(), or ", but rewriting the file failed"."""
     why = remux_why(result)
     if why != REWRITE_FAILED:
         return f", but the fix failed, because {why}"
-    return f", but {why}" + (". A chapter in the file ends before it starts" if chapter_failed(result) else "")
-
-
-def chapter_failed(result):
-    """Whether a remux failed only on ffmpeg's line for a chapter that ends before it starts, see decide.CHAPTER. ffmpeg
-    then exited 0, and each line of the error is that line. proof.bad_lines() keeps the line, so the remux refuses."""
-    head, _, err = (result or "").partition(": ffmpeg exited 0: ")
-    lines = [x.strip() for x in err.splitlines() if x.strip()]
-    return head == REMUX_FAILED and bool(lines) and all(map(decide.CHAPTER.fullmatch, lines))
+    return f", but {why}"
 
 
 def stays(x, t):
