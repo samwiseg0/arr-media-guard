@@ -277,7 +277,7 @@ def post(g, monkeypatch):
     serve = g.arr_serve
     monkeypatch.setattr(serve.Handler, "auth", AUTH.encode())
     monkeypatch.setattr(serve, "REFUSALS", serve.Refusals())
-    srv = serve.Server(("127.0.0.1", 0), serve.Handler)
+    srv = serve.Server(("", 0), serve.Handler)
 
     def send(path, body):
         t = threading.Thread(target=srv.handle_request)

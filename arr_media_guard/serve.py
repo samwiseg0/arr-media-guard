@@ -6,11 +6,11 @@ is installed in their containers.
 
   arr-media-guard --serve
 
-It listens on port PORT. Each instance posts to /<its name>, Radarr to /radarr and Sonarr to /sonarr, with HTTP basic
-auth. The user and password are WEBHOOK_USER and WEBHOOK_PASSWORD, from the env file or the environment. When the
-password is empty in the env file, the listener writes a new one at its start, see new_password(). Without a user, the
-listener does not start. The body gives the same runner.Event that hook() reads from the Custom Script variables, with
-the checks of runner.Event.from_webhook().
+It listens on port PORT, on IPv6 and IPv4. Each instance posts to /<its name>, Radarr to /radarr and Sonarr to
+/sonarr, with HTTP basic auth. The user and password are WEBHOOK_USER and WEBHOOK_PASSWORD, from the env file or the
+environment. When the password is empty in the env file, the listener writes a new one at its start, see
+new_password(). Without a user, the listener does not start. The body gives the same runner.Event that hook() reads
+from the Custom Script variables, with the checks of runner.Event.from_webhook().
 A Download event (an import or an upgrade) becomes its job through queue_job(), so the worker and the queue stay one
 code path. A Test event runs runner.app_check(), as the hook's Test does. With KEEP_REPLACED on, a Grab event
 hard-links the files the grab may replace, see grab(). The listener refuses a body that fails a check with a log line.
@@ -140,15 +140,28 @@ WRITES = threading.Lock()   # queue_job() runs under it, so the threads queue on
 
 
 class Server(http.server.HTTPServer):
-    """The listener's server. It serves each request on a bounded pool of THREADS threads."""
+    """The listener's server. It serves each request on a bounded pool of THREADS threads. One IPv6 socket takes IPv4
+    too. A host whose kernel has no IPv6 gets an IPv4 socket."""
+    address_family = socket.AF_INET6 if socket.has_dualstack_ipv6() else socket.AF_INET
     request_queue_size = BACKLOG   # the kernel's queue of connections not yet accepted
 
     def __init__(self, address, handler):
-        super().__init__(address, handler)
         self.pool = concurrent.futures.ThreadPoolExecutor(THREADS)
         self.slots = threading.BoundedSemaphore(THREADS + BACKLOG)
         self.open, self.mu = set(), threading.Lock()   # the connections in a thread or waiting for one
         self.queued = True   # a job was queued since the last look. True: the first look finds work a stopped container left.
+        super().__init__(address, handler)   # last, because a failed bind calls server_close(), which reads the fields above
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)   # the sysctl bindv6only can turn IPv4 off
+        super().server_bind()
+
+    def get_request(self):
+        """The connection and its client's address. An IPv6 socket gives an IPv4 client as ::ffff:192.0.2.1, and each
+        log line shows 192.0.2.1."""
+        request, address = super().get_request()
+        return request, (address[0].removeprefix("::ffff:"), *address[1:])
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):   # a flood of connections: this one closes at once

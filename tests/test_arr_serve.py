@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Unit tests for serve.py, the Webhook listener, and for PATH_MAP and the API key.
 
-No network beyond 127.0.0.1. The package is loaded as h, see amg.py, and h.arr_serve is its listener. The app API is a fake. The HTTP tests run the real handler on a free local port. One test forks
+No network beyond 127.0.0.1 and ::1. The package is loaded as h, see amg.py, and h.arr_serve is its listener. The app API is a fake. The HTTP tests run the real handler on a free local port. One test forks
 the real listener and stops it with SIGTERM.
 
 Run: pytest tests/test_arr_serve.py
@@ -671,7 +671,7 @@ def settled(srv, slots):
 def server(app, monkeypatch):
     """The real handler on a free local port. send() makes one request and serves it."""
     monkeypatch.setattr(arr_serve.Handler, "auth", AUTH.encode())
-    srv = arr_serve.Server(("127.0.0.1", 0), arr_serve.Handler)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
     srv.queued = False
     slots = arr_serve.THREADS + arr_serve.BACKLOG
 
@@ -1263,11 +1263,11 @@ def test_a_length_of_other_digits_is_refused(server, app):
 def test_a_slow_body_is_refused_after_the_read_timeout(app, server, monkeypatch):
     assert arr_serve.Handler.timeout == arr_serve.READ_TIMEOUT   # every read of a client waits at most this long
     monkeypatch.setattr(arr_serve.Handler, "timeout", 0.5)
-    srv = arr_serve.Server(("127.0.0.1", 0), arr_serve.Handler)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
     t = threading.Thread(target=srv.handle_request)
     t.start()
     started = time.monotonic()
-    with socket.create_connection(srv.server_address, timeout=20) as c:
+    with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=20) as c:
         c.sendall(f"POST /radarr HTTP/1.1\r\nHost: x\r\nAuthorization: {AUTH}\r\nContent-Length: 100\r\n\r\n{{}}".encode())
         assert c.recv(100).startswith(b"HTTP/1.0 408") and time.monotonic() - started < 5
     t.join(20)
@@ -1278,11 +1278,11 @@ def test_a_slow_body_is_refused_after_the_read_timeout(app, server, monkeypatch)
 
 def test_a_body_short_by_one_byte_is_refused(app, monkeypatch):
     monkeypatch.setattr(arr_serve.Handler, "auth", AUTH.encode())
-    srv = arr_serve.Server(("127.0.0.1", 0), arr_serve.Handler)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
     t = threading.Thread(target=srv.handle_request)
     t.start()
     raw = b'{"eventType": "Test"}'   # whole JSON, so only the length check refuses it
-    with socket.create_connection(srv.server_address, timeout=20) as c:
+    with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=20) as c:
         c.sendall(f"POST /radarr HTTP/1.1\r\nHost: x\r\nAuthorization: {AUTH}\r\nContent-Length: {len(raw) + 1}\r\n\r\n".encode() + raw)
         c.shutdown(socket.SHUT_WR)
         assert c.recv(100).startswith(b"HTTP/1.0 408")
@@ -1921,7 +1921,7 @@ def test_the_listener_runs_the_daily_jobs_again_once_the_last_run_ended(app, mon
 def live_srv(app, monkeypatch):
     """The real server with its pool, serving in a thread."""
     monkeypatch.setattr(arr_serve.Handler, "auth", AUTH.encode())
-    srv = arr_serve.Server(("127.0.0.1", 0), arr_serve.Handler)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05})
     t.start()
     yield srv
@@ -1992,16 +1992,61 @@ def test_more_idle_connections_than_threads_delay_a_post_at_most_the_deadline(li
         c.close()
 
 
+def ipv6_loopback():
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET6) as s:
+        s.bind(("::1", 0))
+        return True
+    return False
+
+
+@pytest.mark.parametrize("client", ["127.0.0.1", pytest.param("::1", marks=pytest.mark.skipif(not ipv6_loopback(), reason="no IPv6 on the loopback"))])
+def test_the_listener_answers_and_logs_the_client_on_ipv4_and_ipv6(live, client, capsys):
+    """One listener takes both families. The logs show the address of the connection, an IPv4 one without ::ffff:, and
+    no X-Forwarded-For header changes it."""
+    def post(auth):
+        c = http.client.HTTPConnection(client, live, timeout=20)
+        c.request("POST", "/radarr", body=b"[]", headers={"Authorization": auth, "X-Forwarded-For": "192.0.2.7"})
+        status = c.getresponse().status
+        c.close()
+        return status
+    assert post(AUTH) == 400
+    (line,) = log_lines()
+    assert line["client"] == client and f'arr-media-guard: {client} "POST /radarr HTTP/1.1" 400' in capsys.readouterr().out
+    assert post("Basic d3Jvbmc6d3Jvbmc=") == 401
+    until = time.monotonic() + 10   # the client has its answer before the pool thread counts the refusal
+    while not arr_serve.REFUSALS.n and time.monotonic() < until:
+        time.sleep(0.01)
+    assert (arr_serve.REFUSALS.n, arr_serve.REFUSALS.last) == (1, client)
+
+
+def test_a_host_without_ipv6_gets_an_ipv4_listener(app, monkeypatch):
+    monkeypatch.setattr(arr_serve.Server, "address_family", socket.AF_INET)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
+    t = threading.Thread(target=srv.handle_request)
+    t.start()
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=20)
+    c.request("GET", "/health")
+    assert c.getresponse().status == 200
+    c.close()
+    t.join(20)
+    srv.server_close()
+
+
+def test_a_taken_port_names_the_reason(live):
+    with pytest.raises(OSError, match="Address already in use"):
+        arr_serve.Server(("", live), arr_serve.Handler)
+
+
 def test_a_connection_past_the_backlog_closes_at_once(app, monkeypatch):
     monkeypatch.setattr(arr_serve, "THREADS", 1)
     monkeypatch.setattr(arr_serve, "BACKLOG", 1)
-    srv = arr_serve.Server(("127.0.0.1", 0), arr_serve.Handler)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05})
     t.start()
     try:
-        first = [socket.create_connection(srv.server_address, timeout=10) for _ in range(2)]   # one thread, one waiting
+        first = [socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=10) for _ in range(2)]   # one thread, one waiting
         time.sleep(0.2)
-        third = socket.create_connection(srv.server_address, timeout=2)
+        third = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=2)
         assert third.recv(10) == b"" and arr_serve.REFUSALS.n == 1
         for c in first + [third]:
             c.close()
@@ -2055,7 +2100,7 @@ def test_one_job_file_is_written_at_a_time(server, app, monkeypatch):
 
 
 def test_a_client_that_went_away_leaves_no_traceback(app, monkeypatch):
-    srv = arr_serve.Server(("127.0.0.1", 0), arr_serve.Handler)
+    srv = arr_serve.Server(("", 0), arr_serve.Handler)
     errors = []
     monkeypatch.setattr(srv, "handle_error", lambda request, address: errors.append(address))
     for ex in (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(104, "reset"), ValueError("a bug")):
