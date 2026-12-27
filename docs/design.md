@@ -4714,6 +4714,11 @@ never writes a `WEBHOOK_PASSWORD` or `WEBHOOK_USER` that came from the environme
 environment would win over the written value at the next start. The worker and the nightly jobs
 inherit the listener's environment, so every program reads the same settings.
 
+**Addresses.** One IPv6 socket takes IPv4 clients too. When the kernel has no IPv6, the listener opens an
+IPv4 socket. The log lines show the address of the connection, and an IPv4 client shows as
+`192.0.2.1`, without the `::ffff:` that the socket puts before it. The listener reads no
+`X-Forwarded-For` header, so behind a proxy the lines show the proxy.
+
 **Requests.** The listener serves 32 requests at once on a pool of threads. Each request has 10
 seconds for its headers and body together, so a client that sends one byte at a time loses its
 connection, and an idle connection gives its thread back. Up to 64 more connections wait for a

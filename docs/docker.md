@@ -226,6 +226,7 @@ process that checks the files, in the same container. Each import waits in the *
 it. Imports always go first, and a deep analysis, the slower subtitle check after an import, runs only while no import
 waits. The listener starts the worker when a job waits, and looks again every minute.
 
+- It answers on IPv4 and IPv6, on the same port. On a host with no IPv6 it answers on IPv4.
 - It takes a post only with the right user and password, and a body of at most 1 MiB.
 - It asks the app for the file by its id, and uses the path the app gives.
 - It refuses a post that names a file of another item. For an upgrade it also checks the old file, the file the upgrade
