@@ -728,11 +728,20 @@ whole, so it is logged only. In MP4 and MOV the read pass names no byte inside a
 there is logged only. In AVI, MPEG-TS and VOB the read pass named no byte inside a gap either, and silent PCM left no
 zero run. So in those containers every run counts, whatever the audio.
 
-A healthy file prints nothing in the read pass, except at zero padding (below). Every line counts, except the lines the
-windows skip too: ffmpeg's repeat counter, the line for an inverted chapter, the line for a chapter reference to a
-missing track and the null muxer's complaint of a repeated timestamp. That complaint names
+A healthy file prints nothing in the read pass, except at zero padding (below). Every line counts, except the MPEG-2
+header line below and the lines the windows skip too: ffmpeg's repeat counter, the line for an inverted chapter,
+the line for a chapter reference to a missing track and the null muxer's complaint of a repeated timestamp. That complaint names
 no byte of the file, and a healthy episode printed it. A remux printed it once a packet, so the stderr goes through a pipe and only the other lines stay.
 A line that names a byte within 1 percent of the file of a run that counts belongs to that run, so it adds no doubt.
+
+**An MPEG-2 header line.** Some DVD remuxes hold a picture coding extension in the sequence header of the MPEG-2 track.
+ffmpeg decodes that header as it opens the file and logs `[mpeg2video @ 0x..] ignoring pic cod ext after 0`, one line a
+file. It logs the line at its error level, so the log level does not tell the line from damage. The read pass leaves the
+line out (`decide.copy_noise()`). The windows count it. They decode the video, and a picture with a lost header in the
+middle of a file printed only this line there. In the read pass such a picture prints nothing, unless it is one of the
+first pictures that ffmpeg decodes as it opens the file. So AMG does not report a lost header of the
+first picture.
+
 `-ignore_unknown` leaves out a stream of a type ffmpeg does not know, as in some MPEG-TS files. `-map -0:N` leaves
 out the AC-3 core of a Blu-ray TrueHD PID when it has no sample rate as ffmpeg opens the file, see "Blu-ray TrueHD"
 (`checks.truehd_cores()`). A PID with no core PES gives such a core, and so does one whose core PES start after

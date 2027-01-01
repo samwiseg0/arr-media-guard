@@ -1474,6 +1474,10 @@ CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Chapter end time 
 # lacks. ffmpeg logs it as it opens such a file and reads no chapter from that track. The line names no frame, so it is
 # noise as CHAPTER is.
 QT_CHAPTER = re.compile(r"\[[\w,]+ @ 0x[0-9a-f]+\] (?:\[error\] )?Referenced QT chapter track not found")
+# The mpeg2video decoder's line for a picture coding extension with no picture header before it. Some DVD remuxes hold that
+# extension in the sequence header of the track, and ffmpeg logs the line at its error level as it opens such a file. The
+# full read leaves it out, see copy_noise(). A window decodes the video, and a lost picture can print only this line there.
+PIC_EXT = re.compile(r"\[mpeg2video @ 0x[0-9a-f]+\] ignoring pic cod ext after 0")
 NO_DECODER = "no decoder found"   # ffmpeg has no decoder for the video track, such as encrypted video (encv)
 # ffmpeg's evidence of an encrypted track: the CENC FourCC of a sample entry, and the key id of a Matroska ContentEncryption
 ENCRYPTED = re.compile(r"\bencv\b|\benc_key_id\b")
@@ -1515,6 +1519,11 @@ def chapter(line):
 def noise(line):
     """Whether one stderr line of ffmpeg is noise: it holds a text of NOISE, or it is a chapter() line."""
     return any(n in line for n in NOISE) or chapter(line)
+
+
+def copy_noise(line):
+    """Whether one stderr line of the read pass of the whole-file check is noise: a noise() line or the PIC_EXT line."""
+    return noise(line) or bool(PIC_EXT.fullmatch(line.strip()))
 
 
 def parse_window(stderr, rc=0):
@@ -1682,18 +1691,18 @@ def copy_kind(line):
 
 
 def parse_copy(stderr, rc, size):
-    """The read pass's stderr and exit code -> a dict. lines: every line except noise(), as the windows read it. A
-    healthy file prints none. The null muxer's complaint of a repeated timestamp names no byte of the file, and
-    healthy files print it. ran is False when ffmpeg could not open the file, which is no doubt. pos: the bytes the
-    lines name, and at: those as shares of size. loose: the lines that name no place. truncated: the loose lines that
-    start with TAIL_LINE. noise: the noise() lines. first: the first lines, for the log. kinds: the count of lines of
-    each kind of copy_kind(), "other" for None. audio: [decoder name, its lines] for each audio decoder that printed
-    one, where a REPEAT line after one of its lines adds its count."""
+    """The read pass's stderr and exit code -> a dict. lines: every line except copy_noise(). A healthy file prints
+    none. The null muxer's complaint of a repeated timestamp names no byte of the file, and healthy files print it. ran
+    is False when ffmpeg could not open the file, which is no doubt. pos: the bytes the lines name, and at: those as
+    shares of size. loose: the lines that name no place. truncated: the loose lines that start with TAIL_LINE. noise:
+    the copy_noise() lines. first: the first lines, for the log. kinds: the count of lines of each kind of copy_kind(),
+    "other" for None. audio: [decoder name, its lines] for each audio decoder that printed one, where a REPEAT line
+    after one of its lines adds its count."""
     lines, audio, last = [], {}, None   # audio: {logger instance: [name, lines]}, last: the instance of the line before
     for x in stderr.splitlines():
         if (r := REPEAT.match(x)) and last:
             audio[last][1] += int(r.group(1))
-        if not x.strip() or noise(x):
+        if not x.strip() or copy_noise(x):
             last = last if r else None   # the repeats of a NOISE line are no audio errors
             continue
         lines.append(x.strip())
@@ -1706,7 +1715,7 @@ def parse_copy(stderr, rc, size):
     return {"ran": not (rc and any(u in x for x in lines for u in UNREADABLE)), "lines": len(lines), "pos": pos,
             "at": [round(b / size, 4) for b in pos] if size else [], "loose": sum(not POS.search(x) for x in lines),
             "truncated": sum(x.startswith(TAIL_LINE) for x in lines if not POS.search(x)),
-            "noise": sum(map(noise, stderr.splitlines())), "first": lines[:3],
+            "noise": sum(map(copy_noise, stderr.splitlines())), "first": lines[:3],
             **({"kinds": dict(kinds), "audio": list(audio.values())} if lines else {})}
 
 

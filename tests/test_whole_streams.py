@@ -83,6 +83,35 @@ def test_the_other_lines_keep_their_doubt():
     assert got["kinds"] == {"container": 1} and got["audio"] == [] and verdict[2:] == (["a full read of the file found damaged data at 50% of the file size"], [], None)
 
 
+def test_the_line_of_an_mpeg2_sequence_header_is_no_error(tmp_path, settings):
+    """A DVD remux set alerted "A full read of the file found 1 error" on each file. The sequence header of its MPEG-2
+    track holds a picture coding extension, and ffmpeg logs a line at its error level as it opens the file. The clip
+    gets that extension over the sequence extension of its track header. Each keyframe repeats the sequence extension.
+    Only the whole line is noise. A window that decodes past a lost picture can print only this line, so the line stays
+    an error there."""
+    line = "[mpeg2video @ 0x609026351a00] ignoring pic cod ext after 0"
+    got, verdict = read(line + "\n")
+    assert (got["lines"], got["noise"]) == (0, 1) and verdict == (None, [], [], [], None)
+    got = {"kept": [], "lines": 0, "noise": 0}
+    hook.copy_lines(io.StringIO(f"{line}\n"), got)
+    assert got == {"kept": [], "lines": 0, "noise": 1}
+    for other in (line + "0", f"x {line}", line.replace("pic cod ext", "SEQ_START_CODE"), "[mpeg2video @ 0x1] ac-tex damaged at 3 4"):
+        assert read(f"{line}\n{other}\n")[1][2] == ["a full read of the file found 1 error"], other
+    frames = "\n".join(f"[Parsed_showinfo_0 @ 0x1] [info] n: {n} pts: {n} pts_time:{n / 25}" for n in range(50))
+    assert D.parse_window(f"{frames}\n{line.replace('] i', '] [error] i')}")["errors"] == 1
+
+    settings(state_dir=str(tmp_path))
+    raw, path = tmp_path / "video.m2v", tmp_path / "remux.mkv"
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4", "-c:v", "mpeg2video", str(raw)], check=True)
+    amg.ffmpeg(["ffmpeg", "-v", "error", "-fflags", "+genpts", "-i", str(raw), "-c", "copy", str(path)], check=True)   # a copy writes the track header
+    data = path.read_bytes()
+    at = data.index(b"\0\0\1\xb5\x14")   # the first sequence extension, in the track header
+    assert at < data.index(b"\x1f\x43\xb6\x75")   # before the first Cluster
+    path.write_bytes(data[:at] + bytes.fromhex("000001b58ffff71c0000") + data[at + 10:])
+    certain, zero, more, fields = hook.whole_check(str(path))
+    assert (certain, zero, more, fields["ffmpeg"]["lines"], fields["ffmpeg"]["noise"]) == (None, [], [], 0, 1), fields
+
+
 def test_truehd_lines_name_no_place_and_count_past_the_kept_lines():
     """Review W3 2026-10-26: the TrueHD and MLP parser print a line for a bad frame at any place of the file, so their
     doubt names no place. copy_lines() counts the audio lines past the COPY_KEEP lines it keeps, with their repeats,
